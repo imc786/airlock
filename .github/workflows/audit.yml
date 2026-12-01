@@ -24,7 +24,7 @@ jobs:
       # Egress locked to the confirmed set. This job holds the write PAT, so any call beyond these three
       # endpoints is a supply-chain signal, not noise; promoted from audit after runs converged here.
       - name: Harden runner (block egress)
-        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -39,7 +39,7 @@ jobs:
 
       - name: Setup pnpm
         # No version: derived from package.json's packageManager field.
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -143,7 +143,7 @@ jobs:
 
       - name: Create pull request
         if: steps.changes.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           # AUTOMATION_TOKEN triggers CI unattended and passes ci.yml's owner check. No github.token
           # fallback: a GITHUB_TOKEN-opened PR is approval-required, so an unset secret fails loudly.
