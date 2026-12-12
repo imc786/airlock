@@ -1,0 +1,923 @@
+name: Auto-merge
+
+# One sweep at a time merges at most one Dependabot or audit-fix PR, onto a main whose tip has an exact
+# green build. The triggers only wake it: every decision is re-read from the API, never the payload.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] no checkout, no artifacts, no payload values reach a step
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: "0 7 * * *" # 07:00 UTC daily, an hour after the audit run
+
+permissions: {}
+
+# Queued sweeps are never cancelled; a dropped one costs nothing, since every sweep reconsiders everything.
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Cheap filter only: CI runs for other PRs wake nothing.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event.workflow_run.event == 'push' ||
+      github.event.workflow_run.event == 'workflow_dispatch' ||
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/') ||
+      github.event.workflow_run.head_branch == 'automated/audit-fix'
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+
+    steps:
+      # The sweep only talks to GitHub, so egress is blocked to exactly that.
+      - name: Harden runner (block non-allowlisted egress)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+
+      # One copy of the placement, parent, classification and eligibility code serves every step below.
+      - name: Write the helpers
+        id: helpers
+        run: |
+          cat > "$RUNNER_TEMP/airlock.sh" <<'AIRLOCK'
+          # shellcheck shell=bash
+          # airlock-helpers. The default shell has no pipefail, so every gh call is captured into a
+          # variable and checked, then parsed by jq in a separate command.
+
+          BOT='github-actions[bot]'
+          DEPENDABOT_ID=49699333
+          RECORD_KEYS='state attempted pr head base lane landed receipt incident_id incident_issue build_sha build_dispatches build_dispatched_at last'
+          RECORD_MARKER='<!-- airlock-record -->'
+          BOT_ISSUES='issues?creator=github-actions%5Bbot%5D&state=all&per_page=100'
+
+          stop_quiet() { echo "::notice::$*"; exit 0; }
+          fail_red() { echo "::error::$*"; exit 1; }
+          go_on() { echo "go=true" >> "$GITHUB_OUTPUT"; }
+          put_output() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+          is_number() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
+
+          # api METHOD ENDPOINT [gh args]: prints the answer; fails on an API error or an empty answer.
+          api() {
+            local method="$1" endpoint="$2" out
+            shift 2
+            out="$(gh api -X "$method" "$endpoint" "$@")" || return 1
+            [ -n "$out" ] || return 1
+            printf '%s\n' "$out"
+          }
+
+          # For calls whose HTTP status decides: sets STATUS (none when nothing answered) and BODY.
+          api_status() {
+            local method="$1" endpoint="$2" out
+            shift 2
+            STATUS=none
+            BODY=
+            out="$(gh api -i -X "$method" "$endpoint" "$@")" || true
+            out="${out//$'\r'/}"
+            [[ "$out" =~ ^HTTP/[0-9.]+\ ([0-9]{3}) ]] || return 0
+            STATUS="${BASH_REMATCH[1]}"
+            case "$out" in *$'\n\n'*) BODY="${out#*$'\n\n'}" ;; esac
+          }
+
+          # ---- The merge record: one open issue by the bot, the marker line, then one fenced block of key: value lines.
+
+          record_body() {
+            local key name value
+            printf '%s\n' "$RECORD_MARKER" '```'
+            for key in $RECORD_KEYS; do
+              name="R_$key"
+              value="${!name}"
+              printf '%s:%s\n' "$key" "${value:+ $value}"
+            done
+            printf '%s\n' '```'
+          }
+
+          record_parse() {
+            local line key value seen=' ' marked=no opened=no closed=no n=0
+            for key in $RECORD_KEYS; do printf -v "R_$key" '%s' ''; done
+            while IFS= read -r line; do
+              n=$((n + 1))
+              line="${line%$'\r'}"
+              if [ "$marked" = no ]; then
+                [ "$line" = "$RECORD_MARKER" ] || { RECORD_ERROR="line $n is not the record marker"; return 1; }
+                marked=yes
+              elif [ "$opened" = no ]; then
+                [ "$line" = '```' ] || { RECORD_ERROR="line $n is not the opening fence"; return 1; }
+                opened=yes
+              elif [ "$closed" = yes ]; then
+                [ -z "$line" ] || { RECORD_ERROR="text after the closing fence"; return 1; }
+              elif [ "$line" = '```' ]; then
+                closed=yes
+              else
+                [[ "$line" =~ ^([a-z_]+):(\ (.*))?$ ]] || { RECORD_ERROR="line $n is not key: value"; return 1; }
+                key="${BASH_REMATCH[1]}"
+                value="${BASH_REMATCH[3]}"
+                case " $RECORD_KEYS " in *" $key "*) ;; *) RECORD_ERROR="unknown key $key"; return 1 ;; esac
+                case "$seen" in *" $key "*) RECORD_ERROR="duplicate key $key"; return 1 ;; esac
+                seen="$seen$key "
+                printf -v "R_$key" '%s' "$value"
+              fi
+            done <<<"$1"
+            [ "$closed" = yes ] || { RECORD_ERROR="no closing fence"; return 1; }
+            for key in $RECORD_KEYS; do
+              case "$seen" in *" $key "*) ;; *) RECORD_ERROR="missing key $key"; return 1 ;; esac
+            done
+            record_check
+          }
+
+          record_check() {
+            local re_id='^[0-9a-f]{40}-[a-z]+(-[a-z]+)*-[0-9]+-[0-9]+$'
+            local re_last='^[0-9a-f]{40} [a-z]+(-[a-z]+)* (merger|owner:[A-Za-z0-9-]+)$'
+            local re_time='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+            RECORD_ERROR="a value is out of range"
+            case "$R_state" in idle | merging | landed | incident) ;; *) return 1 ;; esac
+            case "$R_attempted" in no | yes) ;; *) return 1 ;; esac
+            case "$R_lane" in '' | dependabot | audit) ;; *) return 1 ;; esac
+            case "$R_receipt" in '' | response | pr) ;; *) return 1 ;; esac
+            case "$R_build_dispatches" in '' | 1 | 2 | 3) ;; *) return 1 ;; esac
+            [ -z "$R_pr" ] || is_number "$R_pr" || return 1
+            [ -z "$R_head" ] || is_sha "$R_head" || return 1
+            [ -z "$R_base" ] || is_sha "$R_base" || return 1
+            [ -z "$R_landed" ] || is_sha "$R_landed" || return 1
+            [ -z "$R_build_sha" ] || is_sha "$R_build_sha" || return 1
+            [ -z "$R_build_dispatched_at" ] || [[ "$R_build_dispatched_at" =~ $re_time ]] || return 1
+            [ -z "$R_incident_issue" ] || is_number "$R_incident_issue" || return 1
+            [ -z "$R_incident_id" ] || [[ "$R_incident_id" =~ $re_id ]] || return 1
+            [ -z "$R_last" ] || [[ "$R_last" =~ $re_last ]] || return 1
+            RECORD_ERROR="the build reservation needs all three build_ fields or none"
+            if [ -n "$R_build_sha$R_build_dispatches$R_build_dispatched_at" ]; then
+              [ -n "$R_build_sha" ] && [ -n "$R_build_dispatches" ] && [ -n "$R_build_dispatched_at" ] || return 1
+            fi
+            RECORD_ERROR="the fields do not fit state $R_state"
+            case "$R_state" in
+              idle) [ -z "$R_pr$R_head$R_base$R_lane$R_landed$R_receipt$R_incident_id$R_incident_issue" ] && [ "$R_attempted" = no ] ;;
+              merging) [ -n "$R_pr" ] && [ -n "$R_head" ] && [ -n "$R_base" ] && [ -n "$R_lane" ] && [ -z "$R_landed$R_receipt$R_incident_id$R_incident_issue" ] ;;
+              landed) [ -n "$R_pr" ] && [ -n "$R_head" ] && [ -n "$R_base" ] && [ -n "$R_lane" ] && [ -n "$R_landed" ] && [ -n "$R_receipt" ] && [ "$R_attempted" = yes ] && [ -z "$R_incident_id$R_incident_issue" ] ;;
+              incident) [ -n "$R_incident_id" ] ;;
+            esac
+          }
+
+          record_read() {
+            local json ok body
+            json="$(api GET "repos/$REPO/issues/$RECORD")" || fail_red "Could not read the merge record #$RECORD."
+            ok="$(jq --arg bot "$BOT" '.pull_request == null and .state == "open" and .user.login == $bot
+              and (.body | type) == "string"' <<<"$json")" || fail_red "The merge record #$RECORD is unreadable."
+            [ "$ok" = true ] || fail_red "AIRLOCK_RECORD_ISSUE names #$RECORD, which is not an open issue by $BOT; reopen it or correct the variable."
+            body="$(jq -r '.body' <<<"$json")" || fail_red "The merge record #$RECORD is unreadable."
+            record_parse "$body" || fail_red "The merge record #$RECORD does not parse ($RECORD_ERROR); repair its body."
+          }
+
+          # Edits in place: an edit sends no notification.
+          record_write() {
+            local body json
+            body="$(record_body)"
+            json="$(api PATCH "repos/$REPO/issues/$RECORD" -f "body=$body")" || fail_red "Could not write the merge record #$RECORD."
+            echo "Merge record: $R_state${R_pr:+, PR #$R_pr}${R_landed:+, landed $R_landed}${R_incident_id:+, incident $R_incident_id}"
+          }
+
+          # $1: the new last value, or empty to keep it.
+          record_idle() {
+            R_state=idle R_attempted=no R_pr='' R_head='' R_base='' R_lane='' R_landed='' R_receipt='' R_incident_id='' R_incident_issue=''
+            [ -z "$1" ] || R_last="$1"
+            record_write
+          }
+
+          # ---- GitHub reads. None of these exit, so callers decide what a failure means.
+
+          tip_sha() {
+            local json
+            TIP=
+            json="$(api GET "repos/$REPO/commits/main")" || return 1
+            TIP="$(jq -r '.sha // empty' <<<"$json")" || return 1
+            is_sha "$TIP"
+          }
+
+          ci_workflow_id() {
+            local json
+            [ -z "${CI_ID:-}" ] || return 0
+            json="$(api GET "repos/$REPO/actions/workflows/ci.yml")" || return 1
+            CI_ID="$(jq -r '.id // empty' <<<"$json")" || return 1
+            [[ "$CI_ID" =~ ^[0-9]+$ ]] || { CI_ID=; return 1; }
+          }
+
+          read_pr() {
+            local json fields
+            PR_STATE='' PR_MERGED='' PR_HEAD='' PR_HEAD_REF='' PR_HEAD_REPO='' PR_BASE_REF='' PR_MERGE_SHA='' PR_USER=''
+            json="$(api GET "repos/$REPO/pulls/$1")" || return 1
+            fields="$(jq -r '[.state, .merged, .head.sha, .head.ref, (.head.repo.full_name // "-"), .base.ref,
+              (.merge_commit_sha // "-"), "\(.user.login) \(.user.type) \(.user.id)"] | map(tostring) | join("\u001f")' <<<"$json")" || return 1
+            IFS=$'\x1f' read -r PR_STATE PR_MERGED PR_HEAD PR_HEAD_REF PR_HEAD_REPO PR_BASE_REF PR_MERGE_SHA PR_USER <<<"$fields"
+            case "$PR_STATE/$PR_MERGED" in open/false | closed/false | closed/true) ;; *) return 1 ;; esac
+            is_sha "$PR_HEAD" || return 1
+            [ "$PR_MERGE_SHA" != - ] || PR_MERGE_SHA=
+          }
+
+          # ---- Build evidence for a main commit: main's own CI runs that built exactly it.
+
+          # Every page of a run listing as one array; fails on a failed page, fewer distinct runs than any
+          # page's total_count (a run created mid-listing shifts the pages), or a total of 1000 or more:
+          # the API pages through 1000 runs at most, so a listing at that ceiling may hide more.
+          run_pages() {
+            local pages total
+            pages="$(api GET "$1" --paginate)" || return 1
+            total="$(jq -s 'map(.total_count) | max' <<<"$pages")" || return 1
+            if [[ "$total" =~ ^[0-9]+$ ]] && [ "$total" -ge 1000 ]; then
+              echo "::warning::The gate holds as pending: a CI run listing reached the API's 1,000-result ceiling ($total runs). Delete old runs to resume." >&2
+              return 1
+            fi
+            jq -sc '(map(.workflow_runs[]?) | unique_by(.id)) as $runs | (map(.total_count) | max) as $total
+              | if all(.[]; (.total_count | type) == "number" and (.workflow_runs | type) == "array")
+                  and $total <= ($runs | length)
+                then $runs else error("short listing") end' <<<"$pages"
+          }
+
+          # True when the record reserved a build of $1 under 30 minutes ago. Sets AGE in seconds.
+          reservation_fresh() {
+            AGE=
+            [ "$R_build_sha" = "$1" ] || return 1
+            AGE="$(jq -n --arg at "$R_build_dispatched_at" 'now - ($at | fromdateiso8601) | floor')" ||
+              fail_red "The merge record's build_dispatched_at is unreadable."
+            [ "$AGE" -lt 1800 ]
+          }
+
+          # Sets VERDICT (verified, red, pending, missing or incomplete) for commit $1; read the record
+          # first. Incomplete evidence (a failed page or a short listing) is pending, never a verdict.
+          classify() {
+            local sha="$1" push dispatch runs seen active list run attempt jobs has gated='' decided
+            VERDICT=
+            ci_workflow_id || return 1
+            push="$(run_pages "repos/$REPO/actions/workflows/$CI_ID/runs?head_sha=$sha&event=push&branch=main&per_page=100")" ||
+              { VERDICT=pending; return 0; }
+            # Every dispatch on main: a committer date is the pusher's to set, so it never bounds the evidence.
+            dispatch="$(run_pages "repos/$REPO/actions/workflows/$CI_ID/runs?event=workflow_dispatch&branch=main&per_page=100")" ||
+              { VERDICT=pending; return 0; }
+            runs="$(jq -sc --arg sha "$sha" --arg repo "$REPO" --argjson wf "$CI_ID" '
+              def here: .workflow_id == $wf and .head_branch == "main"
+                and .repository.full_name == $repo and .head_repository.full_name == $repo;
+              [(.[0][] | select(here and .event == "push" and .head_sha == $sha)),
+               (.[1][] | select(here and .event == "workflow_dispatch" and .display_title == "main-build \($sha)"))]
+              | sort_by(.created_at, .id)' <<<"$push"$'\n'"$dispatch")" || return 1
+            # A fresh reservation waits for its own run, whatever older runs say.
+            if reservation_fresh "$sha"; then
+              seen="$(jq --arg at "$R_build_dispatched_at" 'any(.[]; .event == "workflow_dispatch"
+                and (.created_at | fromdateiso8601) >= ($at | fromdateiso8601))' <<<"$runs")" || return 1
+              if [ "$seen" != true ]; then VERDICT=pending; return 0; fi
+            fi
+            # Active runs first: a queued or running run makes S pending, whether or not it has jobs yet.
+            active="$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")" || return 1
+            if [ "$active" != 0 ]; then VERDICT=pending; return 0; fi
+            # Ignored, because the gate never ran: startup failures, skips, approvals, runs with no build job.
+            list="$(jq -r '.[] | select(.conclusion != "startup_failure" and .conclusion != "skipped"
+              and .conclusion != "action_required") | "\(.id) \(.run_attempt)"' <<<"$runs")" || return 1
+            while read -r run attempt; do
+              [ -n "$run" ] || continue
+              [[ "$run" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || return 1
+              jobs="$(api GET "repos/$REPO/actions/runs/$run/attempts/$attempt/jobs")" || return 1
+              has="$(jq '[.jobs[] | select(.name == "build" and .conclusion != "skipped")] | length' <<<"$jobs")" || return 1
+              if [ "$has" != 0 ]; then gated="$gated,$run"; fi
+            done <<<"$list"
+            # A cancellation with a newer run for S (created or started later, in either order) is superseded.
+            decided="$(jq -r --arg gated "$gated" '
+              def superseded($all): . as $r | any($all[]; .id != $r.id
+                and (.created_at > $r.created_at or .run_started_at > $r.run_started_at));
+              ($gated | split(",") | map(select(. != "") | tonumber)) as $ids
+              | . as $all
+              | [.[] | select(.id as $id | any($ids[]; . == $id))
+                  | select(.conclusion != "cancelled" or (superseded($all) | not))]
+              | last | .conclusion // "missing"' <<<"$runs")" || return 1
+            case "$decided" in
+              success) VERDICT=verified ;;
+              failure) VERDICT=red ;;
+              missing) VERDICT=missing ;;
+              *) VERDICT=incomplete ;;
+            esac
+          }
+
+          # Missing or incomplete: dispatch an exact build of $1 and stop. The record (read first) holds
+          # one reservation, written before each dispatch, so a lost run or a slow listing never doubles one.
+          request_build() {
+            local sha="$1" next=1
+            if reservation_fresh "$sha"; then stop_quiet "The exact build of $sha was dispatched ${AGE}s ago; a later sweep reads it."; fi
+            if [ "$R_build_sha" = "$sha" ]; then next=$((R_build_dispatches + 1)); fi
+            if [ "$next" -gt 3 ]; then enter_incident "$sha" build-retries; fi
+            R_build_sha="$sha" R_build_dispatches="$next" R_build_dispatched_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            record_write
+            api_status POST "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref=main -f "inputs[landed]=$sha"
+            [[ "$STATUS" =~ ^2 ]] || fail_red "Could not dispatch the exact build of $sha (answer $STATUS)."
+            stop_quiet "Dispatched exact build $next of 3 for $sha ($VERDICT); a later sweep reads it."
+          }
+
+          # Stops unless main's commit $1 is verified (read the record first): pending stops quietly,
+          # red stops red, and missing or incomplete takes the bounded dispatch. $2 ends each message.
+          require_verified() {
+            classify "$1" || stop_quiet "Could not read the build of $1; $2"
+            case "$VERDICT" in
+              verified) ;;
+              pending) stop_quiet "The build of $1 is pending; $2" ;;
+              red) fail_red "The build of $1 is red; $2" ;;
+              *) request_build "$1" ;;
+            esac
+          }
+
+          # ---- Eligibility of one candidate PR, against BASE (main's verified tip).
+
+          # 0: eligible, with ELIGIBLE_HEAD and ELIGIBLE_LANE set. 1: not eligible. 2: cannot tell yet.
+          # REASON says why. Never exits.
+          check_eligible() {
+            local n="$1" head lane user
+            REASON='' ELIGIBLE_HEAD='' ELIGIBLE_LANE=''
+            read_pr "$n" || { REASON="could not read the PR"; return 2; }
+            if [ "$PR_STATE/$PR_MERGED" != open/false ] || [ "$PR_BASE_REF" != main ] || [ "$PR_HEAD_REPO" != "$REPO" ]; then
+              REASON="not an open PR on main from this repository"
+              return 1
+            fi
+            case "$PR_HEAD_REF" in
+              dependabot/*) lane=dependabot ;;
+              automated/audit-fix) lane=audit ;;
+              *) REASON="head branch $PR_HEAD_REF is not a bot lane"; return 1 ;;
+            esac
+            head="$PR_HEAD"
+            user="$PR_USER"
+            pr_evidence "$n" "$head" "$lane" || return $?
+            file_scope "$head" "$lane" || return $?
+            lane_checks "$n" "$head" "$lane" "$user" || return $?
+            ELIGIBLE_HEAD="$head"
+            ELIGIBLE_LANE="$lane"
+          }
+
+          # The newest pull_request run of ci.yml for the head decides; jobs are read at its own attempt.
+          pr_evidence() {
+            local n="$1" head="$2" lane="$3" runs newest fields status run attempt created ours events changed jobs job ok
+            local need="build preview-e2e"
+            if [ "$lane" = audit ]; then need="$need audit-pr-guard"; fi
+            ci_workflow_id || { REASON="could not read the CI workflow"; return 2; }
+            runs="$(api GET "repos/$REPO/actions/workflows/$CI_ID/runs?head_sha=$head&event=pull_request")" ||
+              { REASON="could not list CI runs for $head"; return 2; }
+            newest="$(jq -c --arg head "$head" --argjson wf "$CI_ID" '[.workflow_runs[]
+              | select(.event == "pull_request" and .head_sha == $head and .workflow_id == $wf)]
+              | sort_by(.created_at, .id) | last // empty' <<<"$runs")" || { REASON="unreadable CI runs"; return 2; }
+            [ -n "$newest" ] || { REASON="no CI run for $head yet"; return 1; }
+            fields="$(jq -r --arg repo "$REPO" --argjson n "$n" '[.status, .id, .run_attempt, .created_at,
+              (.repository.full_name == $repo and .head_repository.full_name == $repo
+                and any(.pull_requests[]?; .number == $n and .base.ref == "main"
+                  and (.base.repo.url // "" | endswith("/repos/" + $repo))))]
+              | map(tostring) | join("\u001f")' <<<"$newest")" || { REASON="unreadable CI run"; return 2; }
+            IFS=$'\x1f' read -r status run attempt created ours <<<"$fields"
+            [ "$status" = completed ] || { REASON="CI for $head is $status"; return 2; }
+            [ "$ours" = true ] || { REASON="the newest CI run for $head is not PR #$n's on main in this repository"; return 1; }
+            [[ "$run" =~ ^[0-9]+$ && "$attempt" =~ ^[0-9]+$ ]] || { REASON="unreadable CI run"; return 2; }
+            # A retarget away and back needs fresh CI.
+            events="$(api GET "repos/$REPO/issues/$n/events?per_page=100" --paginate)" || { REASON="could not read the PR's events"; return 2; }
+            changed="$(jq -rs '[add[] | select(.event == "base_ref_changed") | .created_at] | max // empty' <<<"$events")" ||
+              { REASON="unreadable PR events"; return 2; }
+            if [ -n "$changed" ] && ! [[ "$created" > "$changed" ]]; then
+              REASON="the newest CI run for $head predates the PR's last base change"
+              return 1
+            fi
+            jobs="$(api GET "repos/$REPO/actions/runs/$run/attempts/$attempt/jobs")" || { REASON="could not read run $run's jobs"; return 2; }
+            for job in $need; do
+              ok="$(jq --arg job "$job" '[.jobs[] | select(.name == $job)] | length == 1 and .[0].conclusion == "success"' <<<"$jobs")" ||
+                { REASON="unreadable jobs"; return 2; }
+              [ "$ok" = true ] || { REASON="$job did not pass in run $run attempt $attempt"; return 1; }
+            done
+          }
+
+          # Every changed path is in the lane's list, a plain modification, and a 100644 blob at both ends.
+          # The list is judged inside jq, so no filename is ever split by the shell; a refusal prints
+          # names as JSON strings, so a newline in one cannot start a workflow command.
+          file_scope() {
+            local head="$1" lane="$2" allowed compare verdict merge_base paths sha tree f ok
+            case "$lane" in
+              dependabot) allowed='["package.json", "pnpm-lock.yaml"]' ;;
+              *) allowed='["pnpm-lock.yaml", "pnpm-workspace.yaml"]' ;;
+            esac
+            compare="$(api GET "repos/$REPO/compare/$BASE...$head")" || { REASON="could not compare $BASE...$head"; return 2; }
+            verdict="$(jq -r --argjson allowed "$allowed" '
+              def plain: .filename as $f | any($allowed[]; . == $f) and .status == "modified";
+              if (.merge_base_commit.sha // "" | test("^[0-9a-f]{40}$") | not) then "wait the compare has no merge base"
+              elif (.files | type) != "array" or (.files | length) == 0 or (.files | length) >= 300 then
+                "refuse the compare file list is missing, empty or may be truncated"
+              elif any(.files[]; plain | not) then
+                "refuse outside the lane or not a plain modification: \([.files[] | select(plain | not) | .filename | tojson] | join(", "))"
+              else "ok \(.merge_base_commit.sha)" end' <<<"$compare")" || { REASON="unreadable compare"; return 2; }
+            case "$verdict" in
+              "ok "*) merge_base="${verdict#ok }" ;;
+              "wait "*) REASON="${verdict#wait }"; return 2 ;;
+              *) REASON="${verdict#refuse }"; return 1 ;;
+            esac
+            is_sha "$merge_base" || { REASON="unreadable compare"; return 2; }
+            # Only names already proven to be in the lane's list reach the shell.
+            paths="$(jq -r --argjson allowed "$allowed" '.files[].filename | select(. as $f | any($allowed[]; . == $f))' <<<"$compare")" ||
+              { REASON="unreadable compare"; return 2; }
+            for sha in "$merge_base" "$head"; do
+              tree="$(api GET "repos/$REPO/git/trees/$sha")" || { REASON="could not read the tree of $sha"; return 2; }
+              while IFS= read -r f; do
+                ok="$(jq --arg f "$f" '.truncated != true
+                  and ([.tree[] | select(.path == $f and .mode == "100644" and .type == "blob")] | length) == 1' <<<"$tree")" ||
+                  { REASON="unreadable tree"; return 2; }
+                [ "$ok" = true ] || { REASON="$f is not a 100644 blob at $sha"; return 1; }
+              done <<<"$paths"
+            done
+          }
+
+          # Passes silently only when every updated-dependencies entry has a non-empty name and exactly one
+          # update-type that is, in full, a minor or patch version update. Otherwise prints the first reason.
+          UPDATES_AWK='
+            function fail(why) { if (reason == "") reason = why }
+            function end_entry() {
+              if (!entries) return
+              if (name == "") fail("entry " entries " has a blank dependency-name")
+              if (count != 1) fail("entry " entries " has " count " update-type lines")
+              else if (type == "") fail("entry " entries " has a blank update-type")
+              else if (type !~ /^version-update:semver-(minor|patch)$/) fail("entry " entries " is " type)
+            }
+            closed { next }
+            !inside && /^updated-dependencies:[[:space:]]*$/ { inside = 1; next }
+            !inside { next }
+            /^\.\.\.[[:space:]]*$/ { end_entry(); closed = 1; next }
+            /^[[:space:]]*- dependency-name:/ {
+              end_entry()
+              entries++
+              count = 0
+              type = ""
+              name = $0
+              sub(/^[[:space:]]*- dependency-name:[[:space:]]*/, "", name)
+              next
+            }
+            /dependency-name:/ { fail("a dependency-name sits outside an entry"); next }
+            /^[[:space:]]*update-type:/ {
+              if (!entries) fail("an update-type sits outside an entry")
+              count++
+              type = $0
+              sub(/^[[:space:]]*update-type:[[:space:]]*/, "", type)
+              next
+            }
+            END {
+              if (!closed) fail("the updated-dependencies block is missing or unterminated")
+              else if (!entries) fail("the updated-dependencies block lists nothing")
+              if (reason != "") { print reason; exit 1 }
+            }'
+
+          # The PR is exactly commit H, and H passes its lane's provenance checks.
+          lane_checks() {
+            local n="$1" head="$2" lane="$3" user="$4" commits fields count sha author committer verified parents parent message why
+            commits="$(api GET "repos/$REPO/pulls/$n/commits")" || { REASON="could not read the PR's commits"; return 2; }
+            fields="$(jq -r '[length, .[0].sha, "\(.[0].author.login) \(.[0].author.id)", .[0].committer.login,
+              "\(.[0].commit.verification.verified) \(.[0].commit.verification.reason)", (.[0].parents | length),
+              .[0].parents[0].sha] | map(tostring) | join("\u001f")' <<<"$commits")" || { REASON="unreadable commits"; return 2; }
+            IFS=$'\x1f' read -r count sha author committer verified parents parent <<<"$fields"
+            if [ "$count" != 1 ] || [ "$sha" != "$head" ]; then
+              REASON="the PR must be exactly one commit, $head"
+              return 1
+            fi
+            if [ "$lane" = dependabot ]; then
+              [ "$user" = "dependabot[bot] Bot $DEPENDABOT_ID" ] || { REASON="the PR author is not the Dependabot app"; return 1; }
+              if [ "$author" != "dependabot[bot] $DEPENDABOT_ID" ] || [ "$committer" != web-flow ] || [ "$verified" != "true valid" ]; then
+                REASON="$head is not a verified Dependabot commit"
+                return 1
+              fi
+              message="$(jq -r '.[0].commit.message' <<<"$commits")" || { REASON="unreadable commit message"; return 2; }
+              why="$(awk "$UPDATES_AWK" <<<"$message")" ||
+                { REASON="updated-dependencies: ${why:-the block is malformed}"; return 1; }
+            else
+              [ "${user%% *}" = "$OWNER" ] || { REASON="the audit PR is not the owner's"; return 1; }
+              [ "$parents $parent" = "1 $BASE" ] || { REASON="$head's one parent is not main's tip $BASE"; return 1; }
+            fi
+            # Re-read after the commit reads, so a push in between is caught.
+            read_pr "$n" || { REASON="could not re-read the PR"; return 2; }
+            if [ "$PR_STATE/$PR_MERGED" != open/false ] || [ "$PR_HEAD" != "$head" ] || [ "$PR_BASE_REF" != main ]; then
+              REASON="the PR moved while it was checked"
+              return 1
+            fi
+          }
+
+          # ---- The merge, and how an attempted merge settles.
+
+          # Sends the merge of R_pr at R_head. $1: fresh (this sweep's first attempt) or retry. A merged answer
+          # with L is persisted as the receipt before any other read; anything else settles from the PR.
+          merge_and_settle() {
+            local resp_l=
+            api_status PUT "repos/$REPO/pulls/$R_pr/merge" -f "sha=$R_head" -f merge_method=squash
+            echo "The merge call for PR #$R_pr at $R_head answered $STATUS."
+            if [ "$STATUS" = 200 ] && jq -e '.merged == true' <<<"$BODY" >/dev/null 2>&1; then
+              resp_l="$(jq -r '.sha // empty' <<<"$BODY")" || resp_l=
+              is_sha "$resp_l" || resp_l=
+            fi
+            if [ -n "$resp_l" ]; then
+              R_state=landed R_landed="$resp_l" R_receipt=response
+              record_write
+              resolve_landed
+              return 0
+            fi
+            read_pr "$R_pr" || fail_red "PR #$R_pr could not be re-read after the merge call answered $STATUS; the record stays merging."
+            if [ "$1" = fresh ]; then settle "$STATUS"; else settle ''; fi
+            case "$SETTLED" in
+              open | unsettled) fail_red "The merge call for PR #$R_pr answered $STATUS and the PR has not settled; the record stays merging." ;;
+            esac
+            apply_settled
+          }
+
+          # Only a read of the PR itself settles an attempt (call read_pr first). $1: this sweep's own first
+          # answer, or empty after an earlier attempt. Sets SETTLED to landed (with LANDED_SHA), idle,
+          # foreign (merged at another head), open (still at H) or unsettled.
+          settle() {
+            SETTLED=unsettled
+            LANDED_SHA=
+            if [ "$PR_MERGED" = true ]; then
+              if [ "$PR_HEAD" != "$R_head" ]; then SETTLED=foreign; return 0; fi
+              LANDED_SHA="$PR_MERGE_SHA"
+              if is_sha "$LANDED_SHA"; then SETTLED=landed; fi
+              return 0
+            fi
+            # A merged PR takes no new pushes, so closed or moved means the attempt did not land.
+            if [ "$PR_STATE" = closed ] || [ "$PR_HEAD" != "$R_head" ]; then SETTLED=idle; return 0; fi
+            case "$1" in 405 | 409 | 422) SETTLED=idle ;; *) SETTLED=open ;; esac
+          }
+
+          # True when the PR is still open on main at R_head and main's tip is still R_base. Reads both.
+          unmoved() {
+            read_pr "$R_pr" && tip_sha || return 2
+            [ "$PR_STATE/$PR_MERGED" = open/false ] && [ "$PR_BASE_REF" = main ] && [ "$PR_HEAD" = "$R_head" ] && [ "$TIP" = "$R_base" ]
+          }
+
+          apply_settled() {
+            case "$SETTLED" in
+              landed)
+                R_state=landed R_landed="$LANDED_SHA" R_receipt=pr
+                record_write
+                resolve_landed
+                ;;
+              idle)
+                echo "::notice::PR #$R_pr did not land at $R_head; it stays open for a later sweep."
+                record_idle ''
+                ;;
+              foreign) enter_incident "$R_head" merged-other-head ;;
+            esac
+          }
+
+          merge_candidate() {
+            if ! is_number "$CANDIDATE_PR" || ! is_sha "$CANDIDATE_HEAD" || ! is_sha "$BASE"; then fail_red "Bad candidate outputs."; fi
+            case "$CANDIDATE_LANE" in dependabot | audit) ;; *) fail_red "Bad candidate lane." ;; esac
+            local rc=0
+            record_read
+            [ "$R_state" = idle ] || fail_red "The merge record is $R_state, not idle."
+            # A run for B can start while the candidates are checked.
+            require_verified "$BASE" "no merge call was made."
+            R_state=merging R_attempted=yes R_pr="$CANDIDATE_PR" R_head="$CANDIDATE_HEAD" R_base="$BASE" R_lane="$CANDIDATE_LANE"
+            record_write
+            # The last reads sit next to the merge call. This run knows that a blocked call was never made.
+            unmoved || rc=$?
+            if [ "$rc" = 2 ]; then
+              record_idle ''
+              fail_red "Could not re-read PR #$R_pr or main before merging; no merge call was made."
+            fi
+            if [ "$rc" != 0 ]; then
+              record_idle ''
+              stop_quiet "PR #$R_pr or main moved before the merge; no merge call was made."
+            fi
+            merge_and_settle fresh
+          }
+
+          # ---- Resolving the record.
+
+          resolve_merging() {
+            local rc=0
+            if [ "$R_attempted" = no ]; then
+              echo "PR #$R_pr was recorded but never sent to the merge endpoint."
+              record_idle ''
+              return 0
+            fi
+            read_pr "$R_pr" || stop_quiet "Could not read PR #$R_pr; the merge record stays merging."
+            settle '' ''
+            case "$SETTLED" in
+              landed | idle | foreign) apply_settled; return 0 ;;
+              unsettled) stop_quiet "PR #$R_pr is merged but its merge commit is not readable yet; the record stays merging." ;;
+            esac
+            # Still open at H: retry exactly that PR and head, and only while main's tip is the recorded,
+            # still verified base. A check that blocks the retry leaves the attempted record as it is,
+            # apart from a build reservation for B.
+            tip_sha || stop_quiet "Could not read main's tip; the merge record stays merging."
+            [ "$TIP" = "$R_base" ] || enter_incident "$R_head" retry-tip-moved
+            require_verified "$R_base" "the merge record stays merging."
+            BASE="$R_base"
+            check_eligible "$R_pr" || rc=$?
+            if [ "$rc" = 2 ]; then stop_quiet "PR #$R_pr cannot be checked yet ($REASON); the merge record stays merging."; fi
+            if [ "$rc" != 0 ] || [ "$ELIGIBLE_HEAD" != "$R_head" ]; then
+              echo "PR #$R_pr is no longer eligible: $REASON"
+              enter_incident "$R_head" retry-not-eligible
+            fi
+            # A run for B can start while the PR is checked.
+            require_verified "$R_base" "the merge record stays merging."
+            rc=0
+            unmoved || rc=$?
+            if [ "$rc" != 0 ]; then stop_quiet "PR #$R_pr or main moved, or could not be re-read, before the retry; the merge record stays merging."; fi
+            merge_and_settle retry
+          }
+
+          # Walks first parents from main's tip: PLACED is yes (L found), no (B or the root reached first),
+          # cap (500 commits without either) or unknown (an API error), which keeps the record.
+          place_landed() {
+            local sha=main json pair next i
+            PLACED=unknown
+            for ((i = 0; i < 500; i++)); do
+              json="$(api GET "repos/$REPO/commits/$sha")" || return 0
+              pair="$(jq -r '"\(.sha) \(.parents[0].sha // "none")"' <<<"$json")" || return 0
+              sha="${pair% *}"
+              next="${pair#* }"
+              is_sha "$sha" || return 0
+              if [ "$sha" = "$R_landed" ]; then PLACED=yes; return 0; fi
+              if [ "$sha" = "$R_base" ] || [ "$next" = none ]; then PLACED=no; return 0; fi
+              is_sha "$next" || return 0
+              sha="$next"
+            done
+            PLACED=cap
+          }
+
+          resolve_landed() {
+            local json ok
+            # A receipt from the merge answer is checked against the PR, and never replaced by it.
+            if [ "$R_receipt" = response ]; then
+              read_pr "$R_pr" || stop_quiet "Could not read PR #$R_pr to check the merge receipt; the record stays landed."
+              if [ "$PR_MERGED" = true ] && [ -n "$PR_MERGE_SHA" ] && [ "$PR_MERGE_SHA" != "$R_landed" ]; then
+                enter_incident "$R_landed" receipt-mismatch
+              fi
+            fi
+            place_landed
+            case "$PLACED" in
+              yes) ;;
+              no) enter_incident "$R_landed" not-on-main ;;
+              cap) enter_incident "$R_landed" placement-cap ;;
+              *) stop_quiet "Could not place $R_landed on main's first-parent history yet; the record stays landed." ;;
+            esac
+            if [ "$R_lane" = audit ]; then
+              json="$(api GET "repos/$REPO/commits/$R_landed")" || fail_red "Could not read $R_landed; the record stays landed."
+              ok="$(jq --arg base "$R_base" '(.parents | length) == 1 and .parents[0].sha == $base' <<<"$json")" ||
+                fail_red "Could not read $R_landed's parents; the record stays landed."
+              [ "$ok" = true ] || enter_incident "$R_landed" audit-parent
+            fi
+            classify "$R_landed" || fail_red "Could not read the build of $R_landed; the record stays landed."
+            case "$VERDICT" in
+              verified) record_idle "$R_landed verified merger" ;;
+              pending) stop_quiet "The exact build of $R_landed is still running, or its runs could not all be listed." ;;
+              red) enter_incident "$R_landed" build-red ;;
+              *) request_build "$R_landed" ;;
+            esac
+          }
+
+          # The reason inside R_incident_id, which is <sha>-<reason>-<run id>-<run attempt>.
+          incident_kind() {
+            local rest="${R_incident_id#*-}"
+            printf '%s\n' "${rest%-*-*}"
+          }
+
+          incident_reason() {
+            case "$(incident_kind)" in
+              not-on-main) echo "PR #$R_pr landed as $R_landed, which is not on main's first-parent history above $R_base." ;;
+              audit-parent) echo "The audit fix landed as $R_landed on a parent other than $R_base, so its files may not match main. audit.yml was dispatched once to propose a correction." ;;
+              build-red) echo "Main's build of ${R_incident_id%%-*} failed." ;;
+              build-retries) echo "Three exact builds of ${R_incident_id%%-*} ended without a result." ;;
+              placement-cap) echo "Placement of $R_landed was not established within 500 first-parent commits of main's tip." ;;
+              receipt-mismatch) echo "The merge answer for PR #$R_pr gave $R_landed, but the PR records another merge commit." ;;
+              retry-tip-moved) echo "An earlier merge attempt of PR #$R_pr at $R_head is unresolved and main has moved past $R_base." ;;
+              retry-not-eligible) echo "An earlier merge attempt of PR #$R_pr at $R_head is unresolved and the PR is no longer eligible." ;;
+              merged-other-head) echo "PR #$R_pr was merged at a head other than $R_head, the one the merger sent." ;;
+              *) echo "Incident $R_incident_id." ;;
+            esac
+          }
+
+          open_pause_issue() {
+            local json title body pr_line='none'
+            [ -z "$R_pr" ] || pr_line="#$R_pr at $R_head"
+            title="Airlock paused: $(incident_kind) ($R_incident_id)"
+            body="$(printf '%s\n' "The auto-merge workflow stopped unattended merges." "" "$(incident_reason)" "" \
+              "- Commit: ${R_incident_id%%-*}" "- PR: $pr_line" "- Base: ${R_base:-none}" "" \
+              "Fix anything broken on main, then close this issue: only the repository owner's close resumes merges, and they wait for main's tip to have a green build.")"
+            json="$(api POST "repos/$REPO/issues" -f "title=$title" -f "body=$body" -f "labels[]=airlock-paused")" ||
+              fail_red "Could not open the airlock-paused issue for $R_incident_id; the next sweep retries."
+            R_incident_issue="$(jq -r '.number // empty' <<<"$json")" || fail_red "Unreadable answer opening the airlock-paused issue."
+            is_number "$R_incident_issue" || fail_red "Unreadable answer opening the airlock-paused issue."
+            record_write
+          }
+
+          # Finds or opens the incident's pause issue, then resolves the incident only on the owner's close.
+          resolve_incident() {
+            local json number state by
+            if [ -z "$R_incident_issue" ]; then
+              # By creator, not label: anyone with triage can label an issue. The id must be a whole
+              # title token, so one id inside a longer one never matches.
+              json="$(api GET "repos/$REPO/$BOT_ISSUES" --paginate)" || fail_red "Could not search $BOT's issues for $R_incident_id."
+              number="$(jq -rs --arg id "($R_incident_id)" --arg bot "$BOT" '[add[]
+                | select(.pull_request == null and .user.login == $bot and any(.title | split(" ")[]; . == $id)) | .number]
+                | min // empty' <<<"$json")" || fail_red "Unreadable issue search."
+              if [ -z "$number" ]; then
+                open_pause_issue
+                fail_red "Unattended merges are paused: $(incident_reason) See #$R_incident_issue."
+              fi
+              R_incident_issue="$number"
+              record_write
+            fi
+            json="$(api GET "repos/$REPO/issues/$R_incident_issue")" || fail_red "Could not read #$R_incident_issue."
+            state="$(jq -r '.state' <<<"$json")" || fail_red "Unreadable #$R_incident_issue."
+            by="$(jq -r '.closed_by.login // empty' <<<"$json")" || fail_red "Unreadable #$R_incident_issue."
+            [ "$state" = closed ] || fail_red "Unattended merges stay paused until the owner closes #$R_incident_issue."
+            [ "$by" = "$OWNER" ] ||
+              fail_red "#$R_incident_issue was closed by ${by:-someone unknown}, not the owner $OWNER, so merges stay paused until the owner reopens and closes it."
+            # The owner's close also grants a fresh build budget.
+            R_build_sha='' R_build_dispatches='' R_build_dispatched_at=''
+            record_idle "${R_incident_id%%-*} $(incident_kind) owner:$by"
+          }
+
+          # Records the incident before searching for or opening its issue, so a lost answer is found
+          # again by its id. The run attempt keeps a re-run from adopting an earlier attempt's issue.
+          enter_incident() {
+            if ! is_number "$GITHUB_RUN_ID" || ! is_number "$GITHUB_RUN_ATTEMPT"; then
+              fail_red "No run id and attempt to name the $2 incident for $1."
+            fi
+            R_state=incident
+            R_incident_id="$1-$2-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            R_incident_issue=
+            record_write
+            # Best effort, sent once on entry and never reconciled.
+            if [ "$2" = audit-parent ]; then
+              api_status POST "repos/$REPO/actions/workflows/audit.yml/dispatches" -f ref=main
+              [[ "$STATUS" =~ ^2 ]] || echo "::warning::Could not dispatch audit.yml (answer $STATUS); run it by hand."
+            fi
+            resolve_incident
+            stop_quiet "Incident $R_incident_id was already closed by the owner."
+          }
+
+          # ---- The steps.
+
+          # Every page: the issues endpoint lists PRs too, so a page of labelled PRs can hide a pause issue.
+          pause_check() {
+            local json open
+            json="$(api GET "repos/$REPO/issues?labels=airlock-paused&state=open&per_page=100" --paginate)" ||
+              stop_quiet "Could not list every airlock-paused issue; a later sweep retries."
+            open="$(jq -rs 'if all(.[]; type == "array") then add else error("not an issue list") end
+              | [.[] | select(.pull_request == null) | "#\(.number)"] | join(" ")' <<<"$json")" ||
+              fail_red "Unreadable airlock-paused issues."
+            [ -z "$open" ] || stop_quiet "Unattended merges are paused by $open. The owner closes it to resume."
+            go_on
+          }
+
+          # The repository variable AIRLOCK_RECORD_ISSUE names the record. Unset is first-time setup: open
+          # the record, or find the one a lost answer left, name it to the owner, and stop red.
+          find_record() {
+            local json found number key
+            if [ -z "$AIRLOCK_RECORD_ISSUE" ]; then
+              json="$(api GET "repos/$REPO/$BOT_ISSUES" --paginate)" || fail_red "Could not search $BOT's issues for a merge record."
+              found="$(jq -rs --arg bot "$BOT" --arg marker "$RECORD_MARKER" '[add[]
+                | select(.pull_request == null and .user.login == $bot and ((.body // "") | startswith($marker + "\n")))]
+                | min_by(.number) // empty | "\(.number) \(.state)"' <<<"$json")" || fail_red "Unreadable issue search."
+              if [ -n "$found" ]; then
+                number="${found% *}"
+                is_number "$number" || fail_red "Unreadable issue search."
+                [ "${found#* }" = open ] || fail_red "The merge record #$number is closed: reopen it, then set the repository variable AIRLOCK_RECORD_ISSUE to $number."
+                fail_red "The merge record is #$number: set the repository variable AIRLOCK_RECORD_ISSUE to $number to start unattended merges."
+              fi
+              for key in $RECORD_KEYS; do printf -v "R_$key" '%s' ''; done
+              R_state=idle R_attempted=no
+              json="$(api POST "repos/$REPO/issues" -f "title=Airlock merge record" -f "body=$(record_body)")" ||
+                fail_red "Could not open the merge record."
+              number="$(jq -r '.number // empty' <<<"$json")" || fail_red "Unreadable answer opening the merge record."
+              is_number "$number" || fail_red "Unreadable answer opening the merge record."
+              fail_red "Opened the merge record #$number: set the repository variable AIRLOCK_RECORD_ISSUE to $number to start unattended merges."
+            fi
+            is_number "$AIRLOCK_RECORD_ISSUE" || fail_red "AIRLOCK_RECORD_ISSUE is not an issue number."
+            RECORD="$AIRLOCK_RECORD_ISSUE"
+            record_read
+            put_output number "$RECORD"
+            go_on
+          }
+
+          resolve_record() {
+            record_read
+            case "$R_state" in
+              merging) resolve_merging ;;
+              landed) resolve_landed ;;
+              incident) resolve_incident ;;
+            esac
+            go_on
+          }
+
+          tip_gate() {
+            # The record first: its build reservation bears on the verdict.
+            record_read
+            tip_sha || fail_red "Could not read main's tip."
+            classify "$TIP" || fail_red "Could not read the build of main's tip $TIP."
+            case "$VERDICT" in
+              verified) ;;
+              red) fail_red "Main's tip $TIP is red: land a fix or re-run its build." ;;
+              pending) stop_quiet "Main's tip $TIP is still building." ;;
+              *) request_build "$TIP" ;;
+            esac
+            put_output base "$TIP"
+            go_on
+          }
+
+          # Oldest first across every page; a page that fails leaves the PRs for a later sweep.
+          find_candidates() {
+            local json list
+            json="$(api GET "repos/$REPO/pulls?state=open&base=main&sort=created&direction=asc&per_page=100" --paginate)" ||
+              stop_quiet "Could not list every open PR; a later sweep retries."
+            list="$(jq -rs --arg repo "$REPO" 'if all(.[]; type == "array") then add else error("not a PR list") end
+              | [.[] | select(.head.repo.full_name == $repo and .base.ref == "main"
+                and ((.head.ref | startswith("dependabot/")) or .head.ref == "automated/audit-fix"))]
+              | sort_by(.created_at, .number) | map(.number | tostring) | join(" ")' <<<"$json")" || fail_red "Unreadable PR list."
+            [ -n "$list" ] || stop_quiet "No Dependabot or audit-fix PR is open."
+            put_output list "$list"
+            go_on
+          }
+
+          pick_candidate() {
+            local n
+            is_sha "$BASE" || fail_red "Bad base output."
+            for n in $CANDIDATES; do
+              is_number "$n" || fail_red "Bad candidate list."
+              if check_eligible "$n"; then
+                put_output pr "$n"
+                put_output head "$ELIGIBLE_HEAD"
+                put_output lane "$ELIGIBLE_LANE"
+                go_on
+                return 0
+              fi
+              echo "::notice::PR #$n stays open: $REASON"
+            done
+            stop_quiet "No candidate is eligible yet."
+          }
+          AIRLOCK
+
+      - name: Pause check
+        id: pause
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          pause_check
+
+      - name: Find or open the merge record
+        id: record
+        if: steps.pause.outputs.go == 'true'
+        env:
+          AIRLOCK_RECORD_ISSUE: ${{ vars.AIRLOCK_RECORD_ISSUE }}
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          find_record
+
+      - name: Resolve the merge record
+        id: resolve
+        if: steps.record.outputs.go == 'true'
+        env:
+          RECORD: ${{ steps.record.outputs.number }}
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          resolve_record
+
+      - name: Tip gate
+        id: tip
+        if: steps.resolve.outputs.go == 'true'
+        env:
+          RECORD: ${{ steps.record.outputs.number }}
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          tip_gate
+
+      - name: Find candidates
+        id: candidates
+        if: steps.tip.outputs.go == 'true'
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          find_candidates
+
+      - name: Check each candidate
+        id: eligible
+        if: steps.candidates.outputs.go == 'true'
+        env:
+          BASE: ${{ steps.tip.outputs.base }}
+          CANDIDATES: ${{ steps.candidates.outputs.list }}
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          pick_candidate
+
+      - name: Merge
+        id: merge
+        if: steps.eligible.outputs.go == 'true'
+        env:
+          RECORD: ${{ steps.record.outputs.number }}
+          BASE: ${{ steps.tip.outputs.base }}
+          CANDIDATE_PR: ${{ steps.eligible.outputs.pr }}
+          CANDIDATE_HEAD: ${{ steps.eligible.outputs.head }}
+          CANDIDATE_LANE: ${{ steps.eligible.outputs.lane }}
+        run: |
+          . "$RUNNER_TEMP/airlock.sh"
+          merge_candidate

@@ -2,13 +2,26 @@ name: CI
 
 on:
   pull_request:
+    branches: [main]
+    # Never add `edited`: a title edit would skip `build`, and a skipped check passes a required one.
     types: [opened, synchronize, reopened]
-  # Post-merge build so two independently-green auto-merges that conflict surface here, not on the next PR.
+  # main's own build of each commit is the evidence auto-merge.yml's tip gate reads.
   push:
     branches: [main]
+  # auto-merge.yml dispatches an exact build of a commit its merge landed, since a GITHUB_TOKEN push runs nothing.
+  workflow_dispatch:
+    inputs:
+      landed:
+        description: "The main commit to build exactly (40-hex SHA)"
+        required: false
+        type: string
 
+# The merger matches a dispatched build to its commit by this title; every other run keeps its default.
+run-name: ${{ inputs.landed && format('main-build {0}', inputs.landed) || '' }}
+
+# A push and a dispatch of one commit share a group, so whichever is cancelled never ran its gate.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || inputs.landed || github.sha }}
   cancel-in-progress: true
 
 permissions:
@@ -24,7 +37,7 @@ jobs:
     steps:
       # GitHub's own runner endpoints are allowed implicitly; these are the rest, as observed in audit mode.
       - name: Harden runner (block non-allowlisted egress)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -33,10 +46,29 @@ jobs:
             registry.npmjs.org:443
             release-assets.githubusercontent.com:443
 
+      - name: Assert the dispatched build targets main
+        if: inputs.landed != ''
+        env:
+          LANDED: ${{ inputs.landed }}
+          REF: ${{ github.ref }}
+        run: |
+          [ "$REF" = refs/heads/main ] || { echo "::error::A landed build runs only from main, not $REF."; exit 1; }
+          [[ "$LANDED" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::landed must be a 40-hex commit SHA."; exit 1; }
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Empty outside a dispatch, which checks out the event's own commit.
+          ref: ${{ inputs.landed }}
           persist-credentials: false
+
+      - name: Assert the exact landed commit is checked out
+        if: inputs.landed != ''
+        env:
+          LANDED: ${{ inputs.landed }}
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$LANDED" ] || { echo "::error::Checked out $head, not the landed commit $LANDED."; exit 1; }
 
       # Pinned by SHA-256 like the actions here, but Dependabot cannot see a download, so bump by hand.
       - name: Lint workflows (actionlint, zizmor)
@@ -44,10 +76,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -fsSL -o /tmp/actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
-          curl -fsSL -o /tmp/zizmor.tar.gz https://github.com/zizmorcore/zizmor/releases/download/v1.30.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+          curl -fsSL -o /tmp/zizmor.tar.gz https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
           printf '%s\n' \
             "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" \
-            "e65324f4430c2717591937edcec90ccbefaf14c174f8ec9415e03ca875b46e1a  /tmp/zizmor.tar.gz" \
+            "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  /tmp/zizmor.tar.gz" \
             | sha256sum -c -
           tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
           tar -xzf /tmp/zizmor.tar.gz -C /tmp zizmor
@@ -59,7 +91,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
           cache: "pnpm"
@@ -84,8 +116,8 @@ jobs:
 
       # No E2E here: it runs once in preview-e2e against the deployed preview.
 
-  # Run Playwright against the real Vercel preview. Skipped for forks (no preview is built for them),
-  # which also skips the auto-merge jobs that need it.
+  # Run Playwright against the real Vercel preview. Skipped for forks (no preview is built for them) and
+  # for main's own builds, which have no PR.
   preview-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -101,7 +133,7 @@ jobs:
       # Observed set: Playwright's CDNs and the preview; no apt sources, since nothing here runs apt.
       # *.vercel.app is the one broad entry: preview hosts are per-deployment.
       - name: Harden runner (block non-allowlisted egress)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -122,7 +154,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
           cache: "pnpm"
@@ -150,53 +182,15 @@ jobs:
           PLAYWRIGHT_BASE_URL: ${{ steps.vercel-preview.outputs.url }}
         run: pnpm test:e2e
 
-  # Auto-merge Dependabot minor/patch PRs once both gates pass. Dependabot pushes to this repo (not a
-  # fork), so it gets a preview and preview-e2e applies. Keyed on the PR author, not github.actor, which
-  # is whoever triggered the run (you, if you reopen the PR).
-  dependabot-auto-merge:
-    runs-on: ubuntu-24.04
-    needs: [build, preview-e2e]
-    if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: write
-      pull-requests: write
-
-    steps:
-      # Merge jobs only talk to GitHub, so egress is blocked to exactly that.
-      - name: Harden runner (block non-allowlisted egress)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: block
-          allowed-endpoints: >
-            github.com:443
-            api.github.com:443
-
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Auto-merge minor and patch updates
-        if: steps.metadata.outputs.update-type == 'version-update:semver-minor' || steps.metadata.outputs.update-type == 'version-update:semver-patch'
-        # --match-head-commit refuses a head pushed after CI ran. If main moved instead, the post-merge build
-        # on main is what catches it.
-        run: gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # The file-scope check below admits only the workspace file and the lockfile, but their contents can
-  # still change what pnpm installs. So main regenerates them itself and the PR must match exactly: the
-  # PR's files are compared, never executed or trusted.
+  # An audit PR may change only the workspace file and the lockfile, but their contents can still change
+  # what pnpm installs. So main regenerates them itself and the PR must match exactly: the PR's files are
+  # compared, never executed or trusted. auto-merge.yml requires this job to pass in the audit lane.
   audit-pr-guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     if: >-
       github.head_ref == 'automated/audit-fix' &&
+      github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login == github.repository_owner
     permissions:
@@ -204,7 +198,7 @@ jobs:
 
     steps:
       - name: Harden runner (block non-allowlisted egress)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -223,7 +217,7 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
 
@@ -253,20 +247,52 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: pr
+          # Depth 2 brings the base commit's tree, which the scope check reads.
+          fetch-depth: 2
           persist-credentials: false
           sparse-checkout: |
             pnpm-lock.yaml
             pnpm-workspace.yaml
           sparse-checkout-cone-mode: false
 
+      # Read from git objects, not the sparse working tree: the PR is one commit on the event's base,
+      # changing nothing but the two files, each a regular 100644 blob at both ends.
+      - name: Require the PR to be one commit changing only the two files
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Paths are whole NUL-terminated names, never split on whitespace or globbed.
+          set -f
+          head="$(git -C pr rev-parse HEAD)"
+          [ "$head" = "$HEAD_SHA" ] || { echo "::error::Checked out $head, not the PR head $HEAD_SHA."; exit 1; }
+          parents="$(git -C pr rev-list --parents -n 1 HEAD)"
+          [ "$parents" = "$HEAD_SHA $BASE_SHA" ] || { echo "::error::The PR head must have exactly one parent, $BASE_SHA."; exit 1; }
+          git -C pr diff-tree -r -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed"
+          [ -s "$RUNNER_TEMP/changed" ] || { echo "::error::The PR changes nothing."; exit 1; }
+          while IFS= read -r -d '' path || [ -n "$path" ]; do
+            case "$path" in
+              pnpm-lock.yaml | pnpm-workspace.yaml) ;;
+              *) printf '::error::The PR changes %q, outside the two dependency files.\n' "$path"; exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/changed"
+          for file in pnpm-lock.yaml pnpm-workspace.yaml; do
+            printf '100644 blob %s\0' "$file" > "$RUNNER_TEMP/want"
+            for end in "$BASE_SHA" HEAD; do
+              git -C pr ls-tree -z --format='%(objectmode) %(objecttype) %(path)' "$end" "$file" > "$RUNNER_TEMP/entry"
+              cmp -s "$RUNNER_TEMP/want" "$RUNNER_TEMP/entry" || { echo "::error::$file is not a 100644 blob at $end."; exit 1; }
+            done
+          done
+
       # A mismatch fails closed. If main moved or a version crossed the quarantine since the audit run,
       # the next daily run regenerates the PR; otherwise it is a change the audit job did not make.
       - name: Require the PR to match main's regeneration
         run: |
           for file in pnpm-workspace.yaml pnpm-lock.yaml; do
-            if ! cmp -s "$file" "pr/$file"; then
+            git -C pr cat-file blob "HEAD:$file" > "$RUNNER_TEMP/pr-$file"
+            if ! cmp -s "$file" "$RUNNER_TEMP/pr-$file"; then
               echo "::error::$file differs from main's own regeneration; review this PR by hand."
-              diff -u "$file" "pr/$file" | head -n 200
+              diff -u "$file" "$RUNNER_TEMP/pr-$file" | head -n 200
               exit 1
             fi
           done
@@ -277,50 +303,3 @@ jobs:
         run: |
           sed -i -E 's/^trustLockfile:.*/trustLockfile: false/' pnpm-workspace.yaml
           pnpm install --frozen-lockfile --lockfile-only
-
-  # Auto-merge the daily audit-fix PR only once every gate passes: audit --fix can inject breaking
-  # major overrides, so branch name + actor alone is never enough.
-  audit-fix-auto-merge:
-    runs-on: ubuntu-24.04
-    needs: [build, preview-e2e, audit-pr-guard]
-    if: >-
-      github.head_ref == 'automated/audit-fix' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login == github.repository_owner
-    permissions:
-      contents: write
-      pull-requests: write
-
-    steps:
-      # Merge jobs only talk to GitHub, so egress is blocked to exactly that.
-      - name: Harden runner (block non-allowlisted egress)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
-        with:
-          egress-policy: block
-          allowed-endpoints: >
-            github.com:443
-            api.github.com:443
-
-      # Blast-radius guard: only AUTOMATION_TOKEN reaches this job, so this matters only if that PAT is
-      # compromised. Fail loudly. The --match-head-commit flag below still pins to the tested head.
-      - name: Assert audit PR only touches dependency config
-        run: |
-          # Fetch first so a gh failure trips set -e; piped into grep it would read as safe.
-          files="$(gh pr diff --name-only "$PR_URL")"
-          [ -n "$files" ] || { echo "::error::gh pr diff returned no files."; exit 1; }
-          unexpected="$(printf '%s\n' "$files" | grep -vE '^(pnpm-lock\.yaml|pnpm-workspace\.yaml)$' || true)"
-          if [ -n "$unexpected" ]; then
-            echo "::error::Audit PR changes files outside {pnpm-lock.yaml, pnpm-workspace.yaml}:"
-            printf '%s\n' "$unexpected"
-            exit 1
-          fi
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Auto-merge audit fix PR
-        run: gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

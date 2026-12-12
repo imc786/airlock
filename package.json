@@ -7,9 +7,9 @@
     "type": "git",
     "url": "https://github.com/imc786/airlock.git"
   },
-  "packageManager": "pnpm@12.6.0",
+  "packageManager": "pnpm@12.27.0",
   "engines": {
-    "node": ">=24 <25"
+    "node": ">=26 <27"
   },
   "scripts": {
     "dev": "next dev",
@@ -24,22 +24,22 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "next": "^16.4.3",
-    "posthog-js": "^1.454.2",
+    "next": "^16.5.0",
+    "posthog-js": "^1.457.11",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.9",
-    "@playwright/test": "^1.65.1",
+    "@biomejs/biome": "^2.6.10",
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/postcss": "^4.3.5",
-    "@types/node": "^24.19.4",
+    "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
-    "vitest": "^5.1.1",
+    "vitest": "^5.1.2",
     "yaml": "^2.9.1"
   }
 }

@@ -5,6 +5,43 @@ entry says what changed and any action needed when re-syncing a repo that copied
 
 Tags are immutable: a published tag is never moved, only superseded by a new one.
 
+## v13 - unreleased
+
+- **auto-merge.yml (new):** the unattended merge leaves `ci.yml` for a workflow that always runs main's
+  own copy, woken when CI completes and on a schedule. It merges one PR at a time, only onto a main
+  tip whose exact commit has a green build, writes each merge to one record issue before calling
+  GitHub, and then builds exactly the commit that landed. The record is anchored by the
+  `AIRLOCK_RECORD_ISSUE` repository variable, never by a label. Anything it cannot settle pauses
+  unattended merges through an `airlock-paused` issue, which the owner closes to resume. Dependabot
+  PRs merge only when they touch `package.json` and `pnpm-lock.yaml` alone and every update is minor
+  or patch, read from the commit itself; `dependabot/fetch-metadata` is no longer used. Every
+  `.github` change, Dependabot's action bumps included, waits for the owner
+- **ci.yml:** no job holds a write permission, and pull-request CI runs only for PRs targeting main.
+  A `workflow_dispatch` with input `landed` builds exactly that commit on main, titled
+  `main-build <sha>`. `audit-pr-guard` requires base main and a one-commit PR on its base, and checks
+  file modes and bytes from git objects rather than the working tree
+- **audit.yml:** runs only on main
+- **dependabot.yml:** the npm cooldown gains `default-days: 7` beside the semver windows
+- **TEMPLATE_VERSION:** `airlock@v13`; the marker had stayed at v10 through v11 and v12
+- **Node 26:** `engines.node` is `>=26 <27` and `@types/node` is on the 26 line, so CI (through
+  `node-version-file`) and Vercel both build on Node 26 LTS. The Dependabot `@types/node` major ignore
+  now holds the 26 line
+- **pnpm 12.27.0:** `packageManager` bumped from 12.6.0, with `pnpm-lock.yaml` regenerated in the same
+  commit for its `packageManagerDependencies` record, as in v9
+- **Actions and linters:** `pnpm/action-setup` v6.1.1, `actions/setup-node` v7.2.0,
+  `peter-evans/create-pull-request` v8.1.3, `step-security/harden-runner` v2.24.0 and zizmor v1.33.1
+  (its SHA-256 changes with it)
+- **Dependencies:** next 16.5.0, posthog-js 1.457, Biome 2.6.10, Playwright 1.65, Tailwind 4.3.5,
+  postcss 8.5.34 and vitest 5.1. TypeScript stays on 6: the move to the native TypeScript 7
+  compiler is a change of its own
+
+**Adopter action:** copy `auto-merge.yml`, re-copy `ci.yml`, `audit.yml`, `dependabot.yml` and the
+tests, and remove `dependabot/fetch-metadata` from the allowed actions. The merger's first run opens
+its record issue and stops red, naming it: set the repository variable `AIRLOCK_RECORD_ISSUE` to that
+number. Required status checks stay
+`build` and `preview-e2e`. Move `engines.node`, `@types/node` and the Dependabot ignore comment to
+Node 26 together, and bump `packageManager` and regenerate the lockfile in one commit.
+
 ## v12 - 2026-10-24
 
 - **dependabot.yml:** version updates for npm and github-actions run monthly instead of daily. Each
