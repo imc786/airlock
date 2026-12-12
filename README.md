@@ -64,14 +64,21 @@ it is stated up front:
   so no dependency code executes next to the token. An audit PR merges unattended only if it touches
   nothing but `pnpm-workspace.yaml` and `pnpm-lock.yaml`, main's own run of the audit regeneration
   produces both byte for byte, and no pin is inside the quarantine window unless `audit --fix`
-  excluded it. The PR's files are compared, never trusted. That constrains only the workflow's own
-  auto-merge. The token itself has Contents write, which is enough to merge any PR through the API once
+  excluded it. The PR's files are compared, never trusted. That constrains only `auto-merge.yml`.
+  The token itself has Contents write, which is enough to merge any PR through the API once
   the ruleset's required checks pass, and those checks verify function, not safety. So a stolen token
   can land code on `main` that builds and passes E2E, and its PRs run in CI and in Vercel preview
   builds before that. Under the current ruleset nothing stops that merge. A required review from a
   second account would, at the cost of unattended merges, and so would a newly required, trusted check
   the token's PRs cannot pass. Until then, tight scoping and prompt revocation of the PAT are the
   controls that matter.
+- **The merger limits only itself.** `auto-merge.yml` merges one PR at a time, onto a main whose tip
+  has a green build, and never a change under `.github`: action-pin and workflow PRs wait for the
+  owner. The owner, and `AUTOMATION_TOKEN` acting as the owner, can still merge anything that passes
+  the required checks.
+- **The `audit.yml` branch condition is an accident guard only.** It runs the job on `main` alone, but
+  a branch whose own copy drops the condition still runs with `AUTOMATION_TOKEN`. An Environment that
+  holds the token for `main` only would stop that; it is a repository setting for the owner to decide.
 - **Keep the `main` ruleset free of bypass actors.** `AUTOMATION_TOKEN` acts as the owner, so any bypass
   the owner's role holds (Admin included) is the token's too, and a pull-request bypass lets it merge
   through the API without even the required checks. Removing the bypass restores those checks for the
@@ -111,7 +118,8 @@ Copy these files:
 
 - `.github/workflows/audit.yml`
 - `.github/workflows/ci.yml`
-- `.github/scripts/align-overrides.mjs`, which both workflows run
+- `.github/workflows/auto-merge.yml`, the only workflow that merges
+- `.github/scripts/align-overrides.mjs`, which `audit.yml` and `ci.yml` run
 - `.github/dependabot.yml`
 - `.github/TEMPLATE_VERSION`
 - `biome.json`. Its TypeScript override uses `**/` globs: Biome 2 resolves globs against the config, so
@@ -141,13 +149,16 @@ Then:
    CI runs with no `trustLockfile` (the ~24h cold-store red) and no `allowBuilds` protection. The audit
    job regenerates it thereafter.
 5. Adapt the values marked for first use (below).
+6. After the first sweep, which runs when CI first finishes on `main`, set the repo variable
+   `AIRLOCK_RECORD_ISSUE` to the number of the merge record issue it opened. Until then every sweep
+   stops red and names that issue; it never opens a second one.
 
 ### Repo settings the template cannot carry
 
 Template files cannot express repository settings, so "Use this template" does not copy these. All
 four live under **Settings > Actions > General** and take two minutes total:
 
-1. **Workflow permissions: read repository contents (read-only).** Both workflows declare explicit
+1. **Workflow permissions: read repository contents (read-only).** Every workflow declares explicit
    `permissions:` blocks, so this default never applies to them. It exists to protect the workflow
    you add next year without one.
 2. **Untick "Allow GitHub Actions to create and approve pull requests."** Airlock needs neither: the
@@ -156,11 +167,11 @@ four live under **Settings > Actions > General** and take two minutes total:
    turn it off.
 3. **Fork pull request workflows: require approval for all outside collaborators.** On a public repo,
    fork PRs trigger the build job (read-only and secretless: `pull_request` never exposes secrets to
-   forks, and the preview and merge jobs are guarded). This setting is about runner-minute abuse and
-   probing, not secrets.
+   forks, the preview job is guarded and the merger never considers a fork PR). This setting is about
+   runner-minute abuse and probing, not secrets.
 4. **Allow select actions**, restricted to the exact list this template uses: `actions/*`,
-   `pnpm/action-setup`, `dependabot/fetch-metadata`, `peter-evans/create-pull-request`,
-   `patrickedqvist/wait-for-vercel-preview`, `step-security/harden-runner`. A malicious marketplace
+   `pnpm/action-setup`, `peter-evans/create-pull-request`, `patrickedqvist/wait-for-vercel-preview`,
+   `step-security/harden-runner`. A malicious marketplace
    action then cannot be adopted here without an explicit settings change.
 
 ### Adapt on first use
@@ -199,11 +210,32 @@ Node needs no edit: the workflows read `engines.node` from `package.json` via
   by Dependabot version updates instead.
 - **`.github/workflows/ci.yml`** runs a local build gate (workflow lint with actionlint and zizmor,
   Biome, unit tests, build, type-check) and a preview-e2e gate that waits for the Vercel preview and
-  runs Playwright against it. Both audit and Dependabot PRs auto-merge only after both gates pass,
-  pinned to the tested head: CI tests the PR merged with main as it stood, so if main moves before the
-  merge, the post-merge build on main is what catches a conflict. Audit PRs also wait for
-  `audit-pr-guard`, which reruns the audit regeneration from main and refuses the PR unless its
-  workspace file and lockfile match byte for byte.
+  runs Playwright against it. Every job is read-only. It builds PRs into `main`, pushes to `main`, and,
+  on dispatch, one exact `main` commit: that run is titled `main-build <sha>` and asserts it checked
+  out that commit before the gate. Audit PRs also run `audit-pr-guard`, which requires one commit on
+  the base changing only the workspace file and the lockfile, reruns the audit regeneration from main,
+  and refuses the PR unless both files match byte for byte.
+- **`.github/workflows/auto-merge.yml`** is the only merger. A sweep runs when a CI run finishes and
+  daily, an hour after the audit, and merges at most one Dependabot minor or patch PR or audit-fix PR:
+  - An open `airlock-paused` issue stops it.
+  - The merge record, an issue opened by `github-actions[bot]` and named by the `AIRLOCK_RECORD_ISSUE`
+    repo variable, is edited in place. It records each merge before the merge call and holds it until
+    it is resolved: on main's first-parent history and exactly built green. A merged answer is kept as
+    the receipt; a lost answer is resolved from the PR itself.
+  - The tip gate needs a green build of main's tip from main's own CI. When there is none, the sweep
+    dispatches an exact build, `main-build <sha>`, and stops. The record reserves each dispatch first,
+    so one commit gets at most three, half an hour apart, and a reserved commit stays pending until its
+    own run appears. Every dispatch run on `main` is read, never bounded by a commit's date, which the
+    pusher sets. The API lists at most 1,000 runs, so a listing of 1,000 or more holds the gate as
+    pending, with a warning naming that ceiling, until the owner deletes old runs. The same check runs
+    again just before each merge call.
+  - A candidate needs green `build` and `preview-e2e` (and `audit-pr-guard`) at its exact head, only
+    its lane's files changed, and its lane's provenance. The merge is pinned to that head.
+  - Anything it cannot resolve opens an `airlock-paused` issue that says what happened. The owner
+    fixes main and closes the issue to resume unattended merges; a close by anyone else does not count.
+    A merge whose issue the owner closed counts as resolved. When an audit fix lands on a parent other
+    than the one it was checked against, the sweep also dispatches `audit.yml` once, best effort and
+    never retried, so the regeneration can propose a correction.
 - **`pnpm-workspace.base.yaml`** is the hand-maintained source of truth. Edit it, never the live
   `pnpm-workspace.yaml`, which the audit job regenerates.
 
@@ -240,8 +272,8 @@ younger than the quarantine merges unattended only when `audit --fix` itself exc
 guard refuses any other young pin. The advisory checks cover the non-optional dependency scope only.
 This public repo enforces branch protection, so nothing reaches `main` except through a PR
 that passes the gates. Your own project repos might not have branch protection enabled (for example a
-private repo on a free plan), in which case the workflow ordering protects only the automated merge
-paths and anyone with write access can still merge manually.
+private repo on a free plan), in which case the merger's checks protect only its own merges and
+anyone with write access can still merge manually.
 
 ## Licence
 
