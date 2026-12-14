@@ -215,8 +215,11 @@ Node needs no edit: the workflows read `engines.node` from `package.json` via
   out that commit before the gate. Audit PRs also run `audit-pr-guard`, which requires one commit on
   the base changing only the workspace file and the lockfile, reruns the audit regeneration from main,
   and refuses the PR unless both files match byte for byte.
-- **`.github/workflows/auto-merge.yml`** is the only merger. A sweep runs when a CI run finishes and
-  daily, an hour after the audit, and merges at most one Dependabot minor or patch PR or audit-fix PR:
+- **`.github/workflows/auto-merge.yml`** is the only merger. A sweep runs when CI finishes on a push
+  to `main`, on a Dependabot or audit-fix PR, or when the owner runs CI by hand from the Actions tab,
+  and on its daily 07:00 UTC schedule, which GitHub can start hours late. A build that a sweep
+  dispatches can finish without waking another sweep: a later sweep checks its result. Each sweep
+  merges at most one Dependabot minor or patch PR or audit-fix PR:
   - An open `airlock-paused` issue stops it.
   - The merge record, an issue opened by `github-actions[bot]` and named by the `AIRLOCK_RECORD_ISSUE`
     repo variable, is edited in place. It records each merge before the merge call and holds it until
