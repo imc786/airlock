@@ -5,7 +5,21 @@ entry says what changed and any action needed when re-syncing a repo that copied
 
 Tags are immutable: a published tag is never moved, only superseded by a new one.
 
-## v13 - unreleased
+## v14 - 2026-12-15
+
+- **auto-merge.yml:** the PR's CI is read again just before each merge call, fresh or retried, after
+  the last check of main's build. A re-run or a new run for the same head that is queued, running or
+  red stops the call: a fresh merge returns the record to idle, and a retry keeps its attempt for the
+  next sweep's full check
+- **auto-merge.yml:** the merge call pins the PR head but not main, so the check that the landed
+  commit's one parent is the verified base now covers both lanes. A Dependabot merge on any other
+  parent pauses merges as a `dependabot-parent` incident; the audit lane keeps `audit-parent` and its
+  one `audit.yml` dispatch
+
+**Adopter action:** re-copy `auto-merge.yml` and `tests/workflow-guards.test.ts`, and set
+`.github/TEMPLATE_VERSION` to `airlock@v14`; nothing else changes.
+
+## v13 - 2026-12-12
 
 - **auto-merge.yml (new):** the unattended merge leaves `ci.yml` for a workflow that always runs main's
   own copy, woken when CI completes and on a schedule. It merges one PR at a time, only onto a main
