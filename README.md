@@ -233,7 +233,10 @@ Node needs no edit: the workflows read `engines.node` from `package.json` via
     pending, with a warning naming that ceiling, until the owner deletes old runs. The same check runs
     again just before each merge call.
   - A candidate needs green `build` and `preview-e2e` (and `audit-pr-guard`) at its exact head, only
-    its lane's files changed, and its lane's provenance. The merge is pinned to that head.
+    its lane's files changed, and its lane's provenance. Its CI is read again just before each merge
+    call. The merge call pins that head but not main, so a main that moves in between is caught after
+    landing, for either lane, as a merged commit whose parent is not the checked tip, and pauses
+    merges.
   - Anything it cannot resolve opens an `airlock-paused` issue that says what happened. The owner
     fixes main and closes the issue to resume unattended merges; a close by anyone else does not count.
     A merge whose issue the owner closed counts as resolved. When an audit fix lands on a parent other

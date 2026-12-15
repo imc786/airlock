@@ -1366,6 +1366,22 @@ describe("merger sweep", { timeout: 60_000, concurrent: true }, () => {
       }
     });
 
+    it("keeps the attempt as it is, with no call, when the PR's CI is re-run after the retry's checks", async () => {
+      const w = world().after(
+        `GET ${E.prCommits(5)}`,
+        `GET ${E.prRuns(H)}`,
+        ok(runs(prRun(200, { run_attempt: 2, status: "queued", conclusion: null }))),
+      );
+      w.record = merging();
+      const s = await sweep(w);
+      expect(s.code, s.output).toBe(0);
+      expect(merges(s)).toEqual([]);
+      expect(s.output).toContain(`CI for ${H} is queued`);
+      expect(s.record).toEqual({ ...blankRecord, ...merging() });
+      expect(s.calls.filter((c) => c.startsWith(`PATCH ${E.issue(7)}`))).toEqual([]);
+      expectRouted(s);
+    });
+
     it("keeps merging when a retry answers 5xx", async () => {
       const w = world().on(`PUT ${E.merge(5)}`, { status: 502, body: { message: "Bad gateway" } });
       w.triggers.clear();
@@ -1863,6 +1879,48 @@ describe("merger sweep", { timeout: 60_000, concurrent: true }, () => {
         expect(s.record).toEqual({ ...blankRecord, ...kept });
         expectRouted(s);
       }
+    });
+
+    it("re-reads the PR's CI after the candidate checks: a re-run queued meanwhile blocks the call", async () => {
+      const w = world().after(
+        `GET ${E.prCommits(5)}`,
+        `GET ${E.prRuns(H)}`,
+        ok(runs(prRun(200, { run_attempt: 2, status: "queued", conclusion: null }))),
+      );
+      const s = await sweep(w);
+      expect(s.code, s.output).toBe(0);
+      expect(merges(s)).toEqual([]);
+      expect(s.output).toContain(`CI for ${H} is queued`);
+      expect(s.record).toEqual({ ...blankRecord, state: "idle", attempted: "no" });
+      expectRouted(s);
+    });
+
+    it("re-reads the PR's CI after the candidate checks: a re-run finished red meanwhile blocks the call", async () => {
+      const w = world().after(
+        `GET ${E.prCommits(5)}`,
+        `GET ${E.prRuns(H)}`,
+        ok(runs(prRun(200, { run_attempt: 2, conclusion: "failure" }))),
+      );
+      w.get(E.jobs(200, 2), jobsOf(["build", "failure"], ["preview-e2e", "skipped"]));
+      const s = await sweep(w);
+      expect(s.code, s.output).toBe(0);
+      expect(merges(s)).toEqual([]);
+      expect(s.output).toContain(`PR #5's CI no longer passes at ${H} (build did not pass in run 200 attempt 2)`);
+      expect(s.record).toEqual({ ...blankRecord, state: "idle", attempted: "no" });
+      expectRouted(s);
+    });
+
+    it("catches a Dependabot merge that landed on another parent, with no audit.yml dispatch", async () => {
+      const w = world();
+      w.after(`PUT ${E.merge(5)}`, `GET ${E.tip}`, ok(commit(L, X)));
+      w.get(E.commit(L), commit(L, X));
+      const s = await sweep(w);
+      expect(s.code).toBe(1);
+      expect(s.record).toMatchObject({ state: "incident", landed: L, incident_id: `${L}-dependabot-parent-4242-1` });
+      expect(pauseIssues(s)).toHaveLength(1);
+      expect(pauseIssues(s)[0]).toContain(`landed as ${L} on a parent other than ${T}`);
+      expect(auditDispatches(s)).toEqual([]);
+      expect(ciDispatches(s)).toEqual([]);
     });
 
     it("on the fresh path, a B turned red stops red and a B gone missing is dispatched, with no call", async () => {

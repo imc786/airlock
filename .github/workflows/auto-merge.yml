@@ -577,6 +577,11 @@ jobs:
             require_verified "$BASE" "no merge call was made."
             R_state=merging R_attempted=yes R_pr="$CANDIDATE_PR" R_head="$CANDIDATE_HEAD" R_base="$BASE" R_lane="$CANDIDATE_LANE"
             record_write
+            # The PR's CI can be re-run, or run again, while the candidates and B are checked.
+            if ! pr_evidence "$R_pr" "$R_head" "$R_lane"; then
+              record_idle ''
+              stop_quiet "PR #$CANDIDATE_PR's CI no longer passes at $CANDIDATE_HEAD ($REASON); no merge call was made."
+            fi
             # The last reads sit next to the merge call. This run knows that a blocked call was never made.
             unmoved || rc=$?
             if [ "$rc" = 2 ]; then
@@ -620,6 +625,10 @@ jobs:
             fi
             # A run for B can start while the PR is checked.
             require_verified "$R_base" "the merge record stays merging."
+            # The next sweep's full check decides on CI that changed meanwhile.
+            if ! pr_evidence "$R_pr" "$R_head" "$R_lane"; then
+              stop_quiet "PR #$R_pr's CI no longer passes at $R_head ($REASON); the merge record stays merging."
+            fi
             rc=0
             unmoved || rc=$?
             if [ "$rc" != 0 ]; then stop_quiet "PR #$R_pr or main moved, or could not be re-read, before the retry; the merge record stays merging."; fi
@@ -661,11 +670,15 @@ jobs:
               cap) enter_incident "$R_landed" placement-cap ;;
               *) stop_quiet "Could not place $R_landed on main's first-parent history yet; the record stays landed." ;;
             esac
-            if [ "$R_lane" = audit ]; then
-              json="$(api GET "repos/$REPO/commits/$R_landed")" || fail_red "Could not read $R_landed; the record stays landed."
-              ok="$(jq --arg base "$R_base" '(.parents | length) == 1 and .parents[0].sha == $base' <<<"$json")" ||
-                fail_red "Could not read $R_landed's parents; the record stays landed."
-              [ "$ok" = true ] || enter_incident "$R_landed" audit-parent
+            # The merge call pins the PR head, not main, so a main that moved meanwhile shows as another parent.
+            json="$(api GET "repos/$REPO/commits/$R_landed")" || fail_red "Could not read $R_landed; the record stays landed."
+            ok="$(jq --arg base "$R_base" '(.parents | length) == 1 and .parents[0].sha == $base' <<<"$json")" ||
+              fail_red "Could not read $R_landed's parents; the record stays landed."
+            if [ "$ok" != true ]; then
+              case "$R_lane" in
+                audit) enter_incident "$R_landed" audit-parent ;;
+                *) enter_incident "$R_landed" dependabot-parent ;;
+              esac
             fi
             classify "$R_landed" || fail_red "Could not read the build of $R_landed; the record stays landed."
             case "$VERDICT" in
@@ -686,6 +699,7 @@ jobs:
             case "$(incident_kind)" in
               not-on-main) echo "PR #$R_pr landed as $R_landed, which is not on main's first-parent history above $R_base." ;;
               audit-parent) echo "The audit fix landed as $R_landed on a parent other than $R_base, so its files may not match main. audit.yml was dispatched once to propose a correction." ;;
+              dependabot-parent) echo "The Dependabot update landed as $R_landed on a parent other than $R_base, whose build was not checked before the merge." ;;
               build-red) echo "Main's build of ${R_incident_id%%-*} failed." ;;
               build-retries) echo "Three exact builds of ${R_incident_id%%-*} ended without a result." ;;
               placement-cap) echo "Placement of $R_landed was not established within 500 first-parent commits of main's tip." ;;
