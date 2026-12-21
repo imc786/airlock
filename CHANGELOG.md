@@ -5,6 +5,38 @@ entry says what changed and any action needed when re-syncing a repo that copied
 
 Tags are immutable: a published tag is never moved, only superseded by a new one.
 
+## v15 - 2026-12-21
+
+- **TypeScript 7.1:** the template moves to the native compiler. `next build` type-checks with the
+  project's own `tsc` CLI, which Next 16.5 does by default (`experimental.useTypeScriptCli`); with
+  that option set to `false`, `next build` exits under TypeScript 7. Tested on next 16.5.3.
+  `tsconfig.json` gains `"types": ["node"]`, making the template's Node types explicit, since no
+  `@types` package loads by default. The Dependabot `7.0.x` ignore is removed
+- **Tools that load TypeScript's JS API:** on 7, `require("typescript")` returns version information
+  only, and the API moves to `typescript/sync`. Before moving, find every tool that loads
+  `typescript`: treat `typescript` peers in `pnpm-lock.yaml` as leads only, since a package can load
+  it without declaring one, then check first-party tooling and the installed dependencies, pnpm's
+  `node_modules/.pnpm` store included, and run those tools against 7.1. A repo with one that needs
+  the TypeScript 5 or 6 API stays on 6 as a recorded deviation
+- **Repos that stay on TypeScript 6:** Astro sites, because `@astrojs/check` accepts TypeScript 5 and 6
+  only, and any repo with a tool as above. Each keeps `typescript` on `^6`, records the deviation, and
+  adds a Dependabot ignore for `typescript` majors (`update-types: ["version-update:semver-major"]`)
+  with its reason, since `dependabot.yml` no longer holds TypeScript back
+- **pnpm 12.30.1:** `packageManager` bumped from 12.27.0, with `pnpm-lock.yaml` regenerated in the same
+  commit for its `packageManagerDependencies` record, as in v13
+- **Actions and dependencies:** `peter-evans/create-pull-request` v8.1.4, TypeScript 7.1.2, next
+  16.5.3, posthog-js 1.467.2, Biome 2.6.11, Playwright 1.66.1, @types/node 26.6.12, @types/react
+  19.3.4 and postcss 8.5.35. In range, vite moves to 8.4.4 and rolldown to 1.5.1
+- **harden-runner:** `step-security/harden-runner` v2.24.1 is held for the 7-day Actions cooldown and
+  comes with the next release
+
+**Adopter action:** on Next, move to a release that type-checks through the `tsc` CLI (16.5.3 is
+the tested one) and remove any `experimental.useTypeScriptCli: false`. Bump `typescript` to `^7.1.2`
+and add `node` to `compilerOptions.types`, keeping any entries already there (a test runner's
+globals, for one). Re-copy `audit.yml` and `dependabot.yml`, set `.github/TEMPLATE_VERSION` to
+`airlock@v15`, and bump `packageManager` and regenerate the lockfile in one commit. Repos that stay
+on TypeScript 6 follow the bullet above.
+
 ## v14 - 2026-12-15
 
 - **auto-merge.yml:** the PR's CI is read again just before each merge call, fresh or retried, after
