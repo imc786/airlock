@@ -182,9 +182,10 @@ jobs:
           PLAYWRIGHT_BASE_URL: ${{ steps.vercel-preview.outputs.url }}
         run: pnpm test:e2e
 
-  # An audit PR may change only the workspace file and the lockfile, but their contents can still change
-  # what pnpm installs. So main regenerates them itself and the PR must match exactly: the PR's files are
-  # compared, never executed or trusted. auto-merge.yml requires this job to pass in the audit lane.
+  # An audit PR may change only the workspace file, the lockfile and package.json's pnpm pin, but those can
+  # still change what pnpm installs. So main regenerates them itself and the PR must match exactly: the PR's
+  # files are compared, never executed or trusted. auto-merge.yml requires this job to pass in the audit
+  # lane, and leaves a PR that changes package.json to the owner.
   audit-pr-guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -232,6 +233,11 @@ jobs:
         continue-on-error: true
         run: pnpm audit --fix=override --no-optional --config.minimumReleaseAgeStrict=false
 
+      # pnpm takes its own version from packageManager, so an override cannot fix its advisories. Before the
+      # alignment, which can lift a pnpm fix into another major.
+      - name: Raise pnpm past its own advisories
+        run: node .github/scripts/raise-pnpm.mjs
+
       # Overlapping selectors resolve to a weaker target and keep a vulnerable version.
       - name: Align overlapping override targets
         run: node .github/scripts/align-overrides.mjs
@@ -242,7 +248,7 @@ jobs:
       - name: Fail closed if advisories remain
         run: pnpm audit --no-optional
 
-      - name: Checkout the PR's two dependency files only
+      - name: Checkout the PR's dependency files only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
@@ -251,13 +257,14 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout: |
+            package.json
             pnpm-lock.yaml
             pnpm-workspace.yaml
           sparse-checkout-cone-mode: false
 
       # Read from git objects, not the sparse working tree: the PR is one commit on the event's base,
-      # changing nothing but the two files, each a regular 100644 blob at both ends.
-      - name: Require the PR to be one commit changing only the two files
+      # changing nothing but the dependency files, each a regular 100644 blob at both ends.
+      - name: Require the PR to be one commit changing only the dependency files
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -272,11 +279,11 @@ jobs:
           [ -s "$RUNNER_TEMP/changed" ] || { echo "::error::The PR changes nothing."; exit 1; }
           while IFS= read -r -d '' path || [ -n "$path" ]; do
             case "$path" in
-              pnpm-lock.yaml | pnpm-workspace.yaml) ;;
-              *) printf '::error::The PR changes %q, outside the two dependency files.\n' "$path"; exit 1 ;;
+              package.json | pnpm-lock.yaml | pnpm-workspace.yaml) ;;
+              *) printf '::error::The PR changes %q, outside the dependency files.\n' "$path"; exit 1 ;;
             esac
           done < "$RUNNER_TEMP/changed"
-          for file in pnpm-lock.yaml pnpm-workspace.yaml; do
+          for file in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
             printf '100644 blob %s\0' "$file" > "$RUNNER_TEMP/want"
             for end in "$BASE_SHA" HEAD; do
               git -C pr ls-tree -z --format='%(objectmode) %(objecttype) %(path)' "$end" "$file" > "$RUNNER_TEMP/entry"
@@ -288,7 +295,7 @@ jobs:
       # the next daily run regenerates the PR; otherwise it is a change the audit job did not make.
       - name: Require the PR to match main's regeneration
         run: |
-          for file in pnpm-workspace.yaml pnpm-lock.yaml; do
+          for file in package.json pnpm-workspace.yaml pnpm-lock.yaml; do
             git -C pr cat-file blob "HEAD:$file" > "$RUNNER_TEMP/pr-$file"
             if ! cmp -s "$file" "$RUNNER_TEMP/pr-$file"; then
               echo "::error::$file differs from main's own regeneration; review this PR by hand."

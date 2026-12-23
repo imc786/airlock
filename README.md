@@ -28,18 +28,21 @@ unattended:
   `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`. The workflow regenerates the lockfile in a second pass.
 - **The two-pass ordering is load-bearing.** Applying the fix before the natural re-resolve finds
   nothing, then silently re-resolves back to vulnerable versions. Reset to base, re-resolve, then
-  re-fix, align, reconcile, in that order.
+  re-fix, raise pnpm, align, reconcile, in that order.
 - **Overlapping selectors must be aligned before the reconcile.** pnpm applies a weaker selector's
   target (`smol-toml@<1.6.1: ^1.6.1` beside `smol-toml@<=1.8.0: ^1.9.0`), the locked vulnerable version
   satisfies it and the reconcile keeps it. `.github/scripts/align-overrides.mjs` raises every selector
-  the fix added to the highest target within the same package and major, and leaves base entries
-  alone. All 0.x targets share one group. Overlapping selectors across majors are left as written,
-  and the fail-closed audit catches them.
+  the fix added to the highest target within the same package and major (all 0.x targets share one
+  group), and, across majors, to any higher target whose vulnerable range holds a version the
+  selector's own caret range allows. Base entries are left alone.
 - **Dependabot does not bump the pnpm pin itself.** The `packageManager` field is left untouched
   ([dependabot-core#4830](https://github.com/dependabot/dependabot-core/issues/4830) is still open),
   so the one dependency the whole pipeline runs on is the one nothing auto-maintains. The audit job
-  emits a loud warning when pnpm falls behind; the bump stays by hand, because a pnpm major needs a
-  migration checklist.
+  emits a loud warning when pnpm falls behind, and the bump stays by hand with one exception: an
+  advisory against pnpm, which no override can fix. `.github/scripts/raise-pnpm.mjs` then raises the
+  pin to the first fixed version in the same major, once it has cleared the release-age wait. That PR
+  waits for the owner to merge it, along with any other fixes from the same run. A fix in another
+  major is left alone, because a pnpm major needs a migration checklist.
 - **`--fix=override` emits one override per advisory, so selectors can overlap.** This repo's own live
   `pnpm-workspace.yaml` has carried overlapping `postcss` overrides (one version matching more than one
   selector) as a live example. It looks like a corrupted config but is not: the daily regeneration
@@ -60,11 +63,15 @@ it is stated up front:
 - **`AUTOMATION_TOKEN` is a repo-level secret**, readable by any workflow in this repo and not gated
   behind a GitHub Environment (an Environment cannot scope a secret to a specific workflow file, which
   is the protection that would matter here). Compensating controls: the PAT is fine-grained,
-  single-repo, Contents and Pull requests only, and the audit job never materialises `node_modules`,
-  so no dependency code executes next to the token. An audit PR merges unattended only if it touches
-  nothing but `pnpm-workspace.yaml` and `pnpm-lock.yaml`, main's own run of the audit regeneration
-  produces both byte for byte, and no pin is inside the quarantine window unless `audit --fix`
-  excluded it. The PR's files are compared, never trusted. That constrains only `auto-merge.yml`.
+  single-repo, Contents and Pull requests only, and the audit job that holds it runs no package
+  manager: pnpm runs in a separate job with no secrets, whose files the token's job copies without
+  running them. The one repo script it runs is main's own check of `package.json`, which passes no
+  change but a higher pnpm pin in the same major, past the release-age wait. An audit PR merges
+  unattended only if it touches nothing but `pnpm-workspace.yaml` and `pnpm-lock.yaml`, main's own run
+  of the audit regeneration produces both byte for byte, and no pin is inside the quarantine window
+  unless `audit --fix` excluded it. A PR that also raises the pnpm pin in `package.json` must match
+  that regeneration in all three files, and waits for the owner. The PR's files are compared, never
+  trusted. That constrains only `auto-merge.yml`.
   The token itself has Contents write, which is enough to merge any PR through the API once
   the ruleset's required checks pass, and those checks verify function, not safety. So a stolen token
   can land code on `main` that builds and passes E2E, and its PRs run in CI and in Vercel preview
@@ -76,7 +83,7 @@ it is stated up front:
   has a green build, and never a change under `.github`: action-pin and workflow PRs wait for the
   owner. The owner, and `AUTOMATION_TOKEN` acting as the owner, can still merge anything that passes
   the required checks.
-- **The `audit.yml` branch condition is an accident guard only.** It runs the job on `main` alone, but
+- **The `audit.yml` branch condition is an accident guard only.** It runs both jobs on `main` alone, but
   a branch whose own copy drops the condition still runs with `AUTOMATION_TOKEN`. An Environment that
   holds the token for `main` only would stop that; it is a repository setting for the owner to decide.
 - **Keep the `main` ruleset free of bypass actors.** `AUTOMATION_TOKEN` acts as the owner, so any bypass
@@ -119,13 +126,15 @@ Copy these files:
 - `.github/workflows/audit.yml`
 - `.github/workflows/ci.yml`
 - `.github/workflows/auto-merge.yml`, the only workflow that merges
-- `.github/scripts/align-overrides.mjs`, which `audit.yml` and `ci.yml` run
+- `.github/scripts/align-overrides.mjs` and `.github/scripts/raise-pnpm.mjs`, which `audit.yml` and
+  `ci.yml` run
 - `.github/dependabot.yml`
 - `.github/TEMPLATE_VERSION`
 - `biome.json`. Its TypeScript override uses `**/` globs: Biome 2 resolves globs against the config, so
   a bare `*.ts` matches root files only
-- `tests/workflow-guards.test.ts`, `tests/align-overrides.test.ts` and `tests/biome-config.test.ts`,
-  if you have a unit-test lane. They assert your copies of the workflows, the script and `biome.json`
+- `tests/workflow-guards.test.ts`, `tests/align-overrides.test.ts`, `tests/raise-pnpm.test.ts` and
+  `tests/biome-config.test.ts`, if you have a unit-test lane. They assert your copies of the
+  workflows, the scripts and `biome.json`
   still behave, including that the audit PR guard reproduces `audit.yml` step for step, so they are
   only worth copying alongside them. They need the `vitest` and `yaml` devDependencies, a config whose `include` covers `tests/**/*.test.ts`, a `test`
   script, and a `pnpm test` step in `ci.yml`'s build job. Repos with no unit-test lane must add those
@@ -200,13 +209,16 @@ Node needs no edit: the workflows read `engines.node` from `package.json` via
 
 ## How it works
 
-- **`.github/workflows/audit.yml`** runs daily. It resets `pnpm-workspace.yaml` to
-  `pnpm-workspace.base.yaml`, re-resolves the lockfile, re-applies `pnpm audit --fix=override`,
-  aligns overlapping override targets, reconciles the lockfile, and opens a PR only if something
-  changed. The fix step is `continue-on-error`, so a mandatory `pnpm audit` runs after
-  reconciliation and fails the job before any PR is opened: a failed fix must never ship a PR that prunes live overrides. A new advisory with
-  no published fix therefore turns the job red until you add it to `auditConfig.ignoreGhsas` or a
-  patched release lands. It also fails loudly if the automation identity or token is missing, and
+- **`.github/workflows/audit.yml`** runs daily, in two jobs. `regenerate`, which references no secret,
+  resets `pnpm-workspace.yaml` to `pnpm-workspace.base.yaml`, re-resolves the lockfile, re-applies
+  `pnpm audit --fix=override`, raises the pnpm pin past any advisory against pnpm, aligns overlapping
+  override targets, reconciles the lockfile and, if something changed, uploads the result.
+  `open-pr` then takes exactly `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml` and the PR body
+  from that upload and opens the PR. The fix step is `continue-on-error`, so a mandatory `pnpm audit`
+  runs after reconciliation and fails the run before any PR is opened: a failed fix must never ship a
+  PR that prunes live overrides. A new advisory with no published fix therefore turns the job red
+  until you add it to `auditConfig.ignoreGhsas` or a patched release lands. `open-pr` also fails
+  loudly if the automation identity or token is missing, on days with no change too, and `regenerate`
   warns when the pinned pnpm falls behind the registry.
   The audit runs with `--no-optional`, a deliberate scope choice: optional dependencies (where
   platform binaries like sharp's prebuilt artifacts live) are outside the audit lane and are covered
@@ -216,8 +228,8 @@ Node needs no edit: the workflows read `engines.node` from `package.json` via
   runs Playwright against it. Every job is read-only. It builds PRs into `main`, pushes to `main`, and,
   on dispatch, one exact `main` commit: that run is titled `main-build <sha>` and asserts it checked
   out that commit before the gate. Audit PRs also run `audit-pr-guard`, which requires one commit on
-  the base changing only the workspace file and the lockfile, reruns the audit regeneration from main,
-  and refuses the PR unless both files match byte for byte.
+  the base changing only the workspace file, the lockfile and `package.json`, reruns the audit
+  regeneration from main, and refuses the PR unless all three match byte for byte.
 - **`.github/workflows/auto-merge.yml`** is the only merger. A sweep runs when CI finishes on a push
   to `main`, on a Dependabot or audit-fix PR, or when the owner runs CI by hand from the Actions tab,
   and on its daily 07:00 UTC schedule, which GitHub can start hours late. A build that a sweep
@@ -274,11 +286,14 @@ proven. Two rules:
 
 The build and preview-e2e gates verify functionality, not safety: a competently compromised package
 passes them fine. The real install-time protections are `allowBuilds` (deny-by-default), Dependabot
-cooldown, SHA-matched merges, SHA-pinned actions, the minimal-privilege `--lockfile-only` audit job,
-the audit PR content guard, and egress blocked to observed allowlists on every job. The audit lane
-deliberately fast-tracks CVE fixes and so is the one lane where cooldown does not apply: a fix version
-younger than the quarantine merges unattended only when `audit --fix` itself excluded it, and the
-guard refuses any other young pin. The advisory checks cover the non-optional dependency scope only.
+cooldown, SHA-matched merges, SHA-pinned actions, the `--lockfile-only` audit job that runs pnpm with
+no secret, the audit PR content guard, and egress blocked to observed allowlists on every job. The
+audit lane deliberately fast-tracks CVE fixes and so is the one lane where cooldown does not apply: a
+fix version younger than the quarantine merges unattended only when `audit --fix` itself excluded it,
+and the guard refuses any other young pin. An audit PR may change the workspace file, the lockfile
+and, to raise the pnpm pin past an advisory, `package.json`; only the first two merge unattended, and
+the pnpm raise never takes a version still inside the wait. The advisory checks cover the non-optional
+dependency scope only.
 This public repo enforces branch protection, so nothing reaches `main` except through a PR
 that passes the gates. Your own project repos might not have branch protection enabled (for example a
 private repo on a free plan), in which case the merger's checks protect only its own merges and

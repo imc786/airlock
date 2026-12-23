@@ -5,6 +5,28 @@ entry says what changed and any action needed when re-syncing a repo that copied
 
 Tags are immutable: a published tag is never moved, only superseded by a new one.
 
+## v16 - 2026-12-23
+
+- **pnpm advisories:** an override cannot fix an advisory against pnpm itself, so the new
+  `.github/scripts/raise-pnpm.mjs` raises `packageManager` to the first fixed version in the same
+  major, once it is older than `minimumReleaseAge`. `audit-pr-guard` checks `package.json` byte for
+  byte too, and that PR, with any other fixes from the run, waits for the owner to merge it
+- **Two audit jobs:** `audit.yml` runs pnpm in `regenerate`, which holds no secret, and opens the PR
+  from `open-pr`, which holds `AUTOMATION_TOKEN` and runs no package manager. It takes no change to
+  `package.json` but a raised pnpm pin past the release-age wait
+- **Overlaps across majors:** `align-overrides.mjs` also raises a target whose caret range reaches
+  another major's vulnerable range, which otherwise kept a vulnerable version locked
+- v8 to v12 pin pnpm 12.4.1 or 12.6.0, which GHSA-jg5c-8mvg-5wph covers (critical, fixed in 12.10.0),
+  so a repo still on them should move. The advisory needs `enableGlobalVirtualStore`, which the
+  template never sets
+- `step-security/harden-runner` v2.24.1 is still inside the 7-day Actions wait
+
+**Adopter action:** re-copy `audit.yml`, `ci.yml`, `.github/scripts/align-overrides.mjs`,
+`.github/scripts/raise-pnpm.mjs`, `tests/align-overrides.test.ts`, `tests/raise-pnpm.test.ts` and
+`tests/workflow-guards.test.ts`, and set `.github/TEMPLATE_VERSION` to `airlock@v16`. A repo that
+allows only selected actions needs `actions/upload-artifact` and `actions/download-artifact` allowed
+(this template's `actions/*` entry covers them).
+
 ## v15 - 2026-12-21
 
 - **TypeScript 7.1:** the template moves to the native compiler. `next build` type-checks with the

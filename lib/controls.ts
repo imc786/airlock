@@ -39,6 +39,6 @@ export const controls: Control[] = [
     id: "sha-matched-merge",
     title: "SHA-matched unattended auto-merge",
     summary:
-      "Audit and Dependabot PRs merge only after every gate passes, pinned to the tested head commit. An audit PR must also match main's own regeneration of the lockfile and workspace file, byte for byte.",
+      "Audit and Dependabot PRs merge only after every gate passes, pinned to the tested head commit. An audit PR must also match main's own regeneration, byte for byte, and one that raises the pnpm pin waits for the owner.",
   },
 ];

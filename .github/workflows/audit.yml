@@ -14,17 +14,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  audit-fix:
+  # Runs pnpm, including a freshly raised one nobody has reviewed, so it references no secret.
+  regenerate:
     # Accident guard only: a branch's own copy of this file can drop the condition.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
 
     steps:
-      # Egress locked to the confirmed set. This job holds the write PAT, so any call beyond these three
-      # endpoints is a supply-chain signal, not noise; promoted from audit after runs converged here.
+      # Egress locked to the confirmed set: any call beyond these three endpoints is a supply-chain
+      # signal, not noise; promoted from audit after runs converged here.
       - name: Harden runner (block egress)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -49,25 +52,9 @@ jobs:
           # Single source of truth: reads engines.node. No cache: this job never installs.
           node-version-file: package.json
 
-      - name: Assert automation identity is configured
-        # Pass through env, never interpolate ${{ }} into the shell. Empty author silently reverts
-        # create-pull-request to the bot identity, which breaks Vercel's author gate.
-        env:
-          AUTOMATION_AUTHOR: ${{ vars.AUTOMATION_AUTHOR }}
-        run: |
-          if [ -z "$AUTOMATION_AUTHOR" ]; then
-            echo "::error::Set the AUTOMATION_AUTHOR repo variable (see README)."; exit 1
-          fi
-
-      - name: Assert AUTOMATION_TOKEN is valid
-        # Runs before the change gate so a revoked token fails loudly instead of hiding behind a no-PR day.
-        env:
-          GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN }}
-        run: gh api /user > /dev/null || { echo "::error::AUTOMATION_TOKEN is missing or revoked."; exit 1; }
-
       - name: Warn if the pnpm pin is behind
         # Dependabot does not bump the packageManager field; surface minor/major drift only (ignore
-        # patch churn) and never auto-bump, since a pnpm major needs the migration checklist.
+        # patch churn). Only an advisory raises it, and never across a major, which needs the checklist.
         run: |
           pinned="$(node -p "require('./package.json').packageManager.split('@')[1]")"
           latest="$(npm view pnpm version)"
@@ -93,6 +80,11 @@ jobs:
         continue-on-error: true
         run: pnpm audit --fix=override --no-optional --config.minimumReleaseAgeStrict=false
 
+      # pnpm takes its own version from packageManager, so an override cannot fix its advisories. Before the
+      # alignment, which can lift a pnpm fix into another major.
+      - name: Raise pnpm past its own advisories
+        run: node .github/scripts/raise-pnpm.mjs
+
       # Overlapping selectors resolve to a weaker target and keep a vulnerable version.
       - name: Align overlapping override targets
         run: node .github/scripts/align-overrides.mjs
@@ -108,7 +100,7 @@ jobs:
       - name: Check for changes
         id: changes
         run: |
-          if git diff --quiet -- pnpm-lock.yaml pnpm-workspace.yaml; then
+          if git diff --quiet -- package.json pnpm-lock.yaml pnpm-workspace.yaml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -122,6 +114,12 @@ jobs:
             echo "Regenerated \`pnpm audit --fix=override\` run. Managed overrides are rebuilt from"
             echo "\`pnpm-workspace.base.yaml\` every run, so overrides no longer needed are pruned."
             echo ""
+            old="$(git show HEAD:package.json | jq -r .packageManager)"
+            new="$(jq -r .packageManager package.json)"
+            if [ "$old" != "$new" ]; then
+              echo "**pnpm moves from ${old#pnpm@} to ${new#pnpm@}**, so this PR waits for the owner to merge it."
+              echo ""
+            fi
             # Three cases: audit output missing/unparseable/error-shaped (the pre-fix audit did not
             # complete), valid with advisories, or valid with none. Do NOT conflate an outage with zero.
             # has("advisories") accepts only real audit output (pnpm always emits the key, even as {}),
@@ -141,10 +139,93 @@ jobs:
               echo "Advisory summary unavailable (the pre-fix audit did not complete); see the diff for"
               echo "the regenerated overrides."
             fi
-          } > /tmp/pr-body.md
+          } > "$RUNNER_TEMP/pr-body.md"
+
+      - name: Stage the PR files
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/audit-pr"
+          cp package.json pnpm-lock.yaml pnpm-workspace.yaml "$RUNNER_TEMP/pr-body.md" "$RUNNER_TEMP/audit-pr/"
+
+      - name: Upload the PR files
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: audit-pr
+          path: ${{ runner.temp }}/audit-pr
+          retention-days: 1
+          overwrite: true # a re-run of this run uploads the same name again
+          if-no-files-found: error
+
+  # Holds the write PAT: no package manager runs here, and no repo script but main's check of package.json.
+  open-pr:
+    needs: regenerate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Harden runner (block egress)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            registry.npmjs.org:443
+
+      - name: Assert automation identity is configured
+        # Pass through env, never interpolate ${{ }} into the shell. Empty author silently reverts
+        # create-pull-request to the bot identity, which breaks Vercel's author gate.
+        env:
+          AUTOMATION_AUTHOR: ${{ vars.AUTOMATION_AUTHOR }}
+        run: |
+          if [ -z "$AUTOMATION_AUTHOR" ]; then
+            echo "::error::Set the AUTOMATION_AUTHOR repo variable (see README)."; exit 1
+          fi
+
+      - name: Assert AUTOMATION_TOKEN is valid
+        # Runs on every run, so a revoked token fails loudly instead of hiding behind a no-PR day.
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN }}
+        run: gh api /user > /dev/null || { echo "::error::AUTOMATION_TOKEN is missing or revoked."; exit 1; }
+
+      - name: Checkout code
+        if: needs.regenerate.outputs.changed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the PR files
+        if: needs.regenerate.outputs.changed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: audit-pr
+          path: ${{ runner.temp }}/audit-pr
+
+      # The artifact comes from the job that ran pnpm: take these names only, and never run or print them.
+      - name: Accept only the expected files
+        if: needs.regenerate.outputs.changed == 'true'
+        run: |
+          dir="$RUNNER_TEMP/audit-pr"
+          refuse() { echo "::error::The audit artifact is not exactly the expected files."; exit 1; }
+          if [ -L "$dir" ] || [ ! -d "$dir" ]; then refuse; fi
+          if [ "$(find "$dir" -mindepth 1 -maxdepth 1 | wc -l)" -ne 4 ]; then refuse; fi
+          for name in package.json pnpm-lock.yaml pnpm-workspace.yaml pr-body.md; do
+            file="$dir/$name"
+            if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -s "$file" ]; then refuse; fi
+          done
+          # CI and the preview build run package.json's scripts and its pinned version before the guard
+          # answers, so this checkout's own script judges it: only a raise past the release-age wait passes.
+          node .github/scripts/raise-pnpm.mjs --check "$dir/package.json"
+          for name in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
+            cat "$dir/$name" > "$name"
+          done
 
       - name: Create pull request
-        if: steps.changes.outputs.changed == 'true'
+        if: needs.regenerate.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           # AUTOMATION_TOKEN triggers CI unattended and passes ci.yml's owner check. No github.token
@@ -155,7 +236,11 @@ jobs:
           author: ${{ vars.AUTOMATION_AUTHOR }}
           committer: ${{ vars.AUTOMATION_AUTHOR }}
           title: "fix: audit fix for transient dependency vulnerabilities"
-          body-path: /tmp/pr-body.md
+          body-path: ${{ runner.temp }}/audit-pr/pr-body.md
+          add-paths: |
+            package.json
+            pnpm-lock.yaml
+            pnpm-workspace.yaml
           branch: automated/audit-fix
           delete-branch: true
           labels: dependencies
