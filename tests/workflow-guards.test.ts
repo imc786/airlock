@@ -1,8 +1,19 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
@@ -242,12 +253,13 @@ describe("ci.yml", () => {
 describe("audit-pr-guard trust boundaries", () => {
   const ci = jobs("ci.yml");
   const guard = ci["audit-pr-guard"];
-  const audit = jobs("audit.yml")["audit-fix"];
+  const audit = jobs("audit.yml").regenerate;
   const index = (name: string) => guard.steps.findIndex((s) => s.name === name);
   const REGENERATION = [
     "Reset managed config to base",
     "Natural re-resolve (prunes stale overrides)",
     "Re-apply audit fixes",
+    "Raise pnpm past its own advisories",
     "Align overlapping override targets",
     "Reconcile lockfile with regenerated overrides",
     "Fail closed if advisories remain",
@@ -284,13 +296,17 @@ describe("audit-pr-guard trust boundaries", () => {
     expect(main.with?.path).toBeUndefined();
     expect(pr.with?.path).toBe("pr");
     expect(pr.with?.["fetch-depth"]).toBe(2);
-    expect(String(pr.with?.["sparse-checkout"]).trim().split("\n")).toEqual(["pnpm-lock.yaml", "pnpm-workspace.yaml"]);
+    expect(String(pr.with?.["sparse-checkout"]).trim().split("\n")).toEqual([
+      "package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+    ]);
     const readers = guard.steps.filter((s) => /\bpr\//.test(s.run ?? "") || s.run?.includes("git -C pr"));
     expect(readers.map((s) => s.name)).toEqual([
-      "Require the PR to be one commit changing only the two files",
+      "Require the PR to be one commit changing only the dependency files",
       "Require the PR to match main's regeneration",
     ]);
-    const scope = index("Require the PR to be one commit changing only the two files");
+    const scope = index("Require the PR to be one commit changing only the dependency files");
     expect(scope).toBeGreaterThan(guard.steps.indexOf(pr));
     expect(index("Require the PR to match main's regeneration")).toBeGreaterThan(scope);
     expect(index("Require the PR to match main's regeneration")).toBeGreaterThan(
@@ -358,7 +374,10 @@ function gitFixture(
 type Git = (...args: string[]) => string;
 
 describe("audit-pr-guard git checks", () => {
-  const scope = extractRunBlock(workflow("ci.yml"), "Require the PR to be one commit changing only the two files");
+  const scope = extractRunBlock(
+    workflow("ci.yml"),
+    "Require the PR to be one commit changing only the dependency files",
+  );
   const compare = extractRunBlock(workflow("ci.yml"), "Require the PR to match main's regeneration");
   const quarantine = extractRunBlock(workflow("ci.yml"), "Refuse pins inside the quarantine window");
   const BASE = {
@@ -366,7 +385,12 @@ describe("audit-pr-guard git checks", () => {
     "pnpm-lock.yaml": "lock: 1\n",
     "pnpm-workspace.yaml": "trustLockfile: true\n",
   };
-  const REGEN = { "pnpm-lock.yaml": "lock: 2\n", "pnpm-workspace.yaml": "trustLockfile: true\noverrides: {}\n" };
+  const REGEN = {
+    "package.json": "{}\n",
+    "pnpm-lock.yaml": "lock: 2\n",
+    "pnpm-workspace.yaml": "trustLockfile: true\noverrides: {}\n",
+  };
+  const RAISED = { ...REGEN, "package.json": '{"packageManager":"pnpm@12.10.0"}\n' };
   const checkScope = (
     fixture: ReturnType<typeof gitFixture>,
     env: Partial<Record<"HEAD_SHA" | "BASE_SHA", string>> = {},
@@ -378,8 +402,9 @@ describe("audit-pr-guard git checks", () => {
     expect(quarantine).toContain("pnpm install --frozen-lockfile --lockfile-only");
   });
 
-  it("passes one commit on the base that changes only the two files", async () => {
+  it("passes one commit on the base that changes only the dependency files", async () => {
     expect(checkScope(gitFixture(BASE, REGEN))).toBe(0);
+    expect(checkScope(gitFixture(BASE, RAISED))).toBe(0);
   });
 
   it("fails when the checkout is not the event's head", async () => {
@@ -399,8 +424,13 @@ describe("audit-pr-guard git checks", () => {
     expect(checkScope({ ...fixture, head: merge })).not.toBe(0);
   });
 
-  it("fails a third changed file", async () => {
-    expect(checkScope(gitFixture(BASE, { ...REGEN, "package.json": '{"x":1}\n' }))).not.toBe(0);
+  it("fails a changed file outside the dependency files", async () => {
+    expect(checkScope(gitFixture(BASE, { ...REGEN, "next.config.ts": "export default {};\n" }))).not.toBe(0);
+  });
+
+  it("fails package.json as an executable at the head", async () => {
+    const executable = gitFixture(BASE, RAISED, (git) => git("update-index", "--chmod=+x", "package.json"));
+    expect(checkScope(executable)).not.toBe(0);
   });
 
   it("fails a dependency file that is not a 100644 blob at the head", async () => {
@@ -461,6 +491,12 @@ describe("audit-pr-guard git checks", () => {
     expect(regenerated(stale, REGEN)).not.toBe(0);
   });
 
+  it("passes a package.json equal to main's regeneration and fails one a byte off", async () => {
+    expect(regenerated(gitFixture(BASE, RAISED), RAISED)).toBe(0);
+    const off = { ...RAISED, "package.json": '{"packageManager":"pnpm@12.10.1"}\n' };
+    expect(regenerated(gitFixture(BASE, off), RAISED)).not.toBe(0);
+  });
+
   it("fails a PR whose lockfile differs by a single edge", async () => {
     const fixture = gitFixture(BASE, { ...REGEN, "pnpm-lock.yaml": "lock: 2\n# postcss: react@19.3.0\n" });
     expect(regenerated(fixture, REGEN)).not.toBe(0);
@@ -486,11 +522,171 @@ describe("audit-pr-guard git checks", () => {
   });
 });
 
-describe("audit.yml and dependabot.yml", () => {
-  it("runs the audit only on main", async () => {
-    expect(jobs("audit.yml")["audit-fix"].if).toBe("github.ref == 'refs/heads/main'");
+describe("audit.yml's two jobs", () => {
+  const audit = jobs("audit.yml");
+  const open = audit["open-pr"];
+  const actions = (job: Job) =>
+    job.steps.flatMap((s) => (s.uses && !s.uses.startsWith("step-security/harden-runner@") ? [s.uses] : []));
+  const step = (name: string) => open.steps.findIndex((s) => s.name === name);
+
+  it("gives the job that runs pnpm no secret and no variable", async () => {
+    const reference = /\b(secrets|vars)\s*[.[]|github\.token/;
+    const { jobs: _, ...shared } = parsed("audit.yml");
+    expect(JSON.stringify(audit.regenerate)).not.toMatch(reference);
+    expect(JSON.stringify(shared)).not.toMatch(reference);
+    expect(audit.regenerate.permissions).toEqual({ contents: "read" });
   });
 
+  it("runs no package manager, and no repo script but the manifest check, in the job that holds the token", async () => {
+    const holders = Object.keys(audit).filter((name) => JSON.stringify(audit[name]).includes("AUTOMATION_TOKEN"));
+    expect(holders).toEqual(["open-pr"]);
+    const check = /^node \.github\/scripts\/raise-pnpm\.mjs --check "\$dir\/package\.json"$/gm;
+    expect(open.steps.filter((s) => s.run?.match(check)?.length === 1).map((s) => s.name)).toEqual([
+      "Accept only the expected files",
+    ]);
+    for (const { run } of open.steps) {
+      const rest = (run ?? "").replace(check, "");
+      // The lookahead lets the dependency file names through.
+      expect(rest).not.toMatch(/\b(pnpm|pnpx|npm|npx|node|corepack|yarn)\b(?![-.\w])/);
+      expect(rest).not.toContain(".github/scripts");
+    }
+    expect(actions(open).map((uses) => uses.split("@")[0])).toEqual([
+      "actions/checkout",
+      "actions/download-artifact",
+      "peter-evans/create-pull-request",
+    ]);
+  });
+
+  it("opens the PR after every successful regeneration, and only on main", async () => {
+    expect([open.needs].flat()).toEqual(["regenerate"]);
+    for (const job of Object.values(audit)) expect(job.if).toBe("github.ref == 'refs/heads/main'");
+  });
+
+  // A revoked token has to fail on a day with no change too.
+  it("asserts the token whether or not anything changed", async () => {
+    const assertions = open.steps.filter((s) => s.name?.startsWith("Assert "));
+    expect(assertions.map((s) => s.name)).toContain("Assert AUTOMATION_TOKEN is valid");
+    for (const assertion of assertions) expect(assertion.if, assertion.name).toBeUndefined();
+    const changed = "needs.regenerate.outputs.changed == 'true'";
+    for (const gated of open.steps.slice(step("Checkout code"))) expect(gated.if, gated.name).toBe(changed);
+    expect(audit.regenerate).toHaveProperty("outputs.changed", "${{ steps.changes.outputs.changed }}");
+  });
+
+  it("checks the download before the PR takes exactly the three files", async () => {
+    const download = open.steps.findIndex((s) => s.uses?.startsWith("actions/download-artifact@"));
+    const create = open.steps.findIndex((s) => s.uses?.startsWith("peter-evans/create-pull-request@"));
+    expect(step("Accept only the expected files")).toBeGreaterThan(download);
+    expect(create).toBeGreaterThan(step("Accept only the expected files"));
+    expect(download).toBeGreaterThan(step("Checkout code"));
+    expect(String(open.steps[create].with?.["add-paths"]).trim().split("\n")).toEqual([
+      "package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+    ]);
+  });
+
+  const DEPENDENCIES = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"];
+
+  const pinned = (pin: string, build = "next build") =>
+    `{\n  "scripts": { "build": "${build}" },\n  "packageManager": "${pin}"\n}\n\n`;
+  const PINNED = pinned("pnpm@12.6.0");
+  const RAISED = pinned("pnpm@12.10.0");
+  const OLD = [PINNED, "old\n", "old\n"];
+
+  /** The staging step's own output, altered by `tamper`, then the check over a checkout of old files. */
+  function accept(tamper?: (dir: string) => void, times: unknown = { "12.10.0": "2026-01-01T00:00:00.000Z" }) {
+    const root = tempDir("airlock-artifact-");
+    const [source, checkout, temp] = ["source", "checkout", "temp"].map((name) => join(root, name));
+    for (const dir of [source, checkout, temp]) mkdirSync(dir);
+    for (const name of DEPENDENCIES) {
+      const manifest = name === "package.json";
+      writeFileSync(join(source, name), manifest ? RAISED : `new ${name} $(touch ran)\n`);
+      writeFileSync(join(checkout, name), manifest ? PINNED : "old\n", { mode: 0o640 });
+    }
+    writeFileSync(join(temp, "pr-body.md"), "body\n");
+    // The real check runs, with only the registry's answer replaced.
+    cpSync(join(__dirname, "..", ".github", "scripts"), join(checkout, ".github", "scripts"), { recursive: true });
+    writeFileSync(join(checkout, "pnpm-workspace.base.yaml"), "minimumReleaseAge: 1440\n");
+    const stub = join(root, "registry.mjs");
+    writeFileSync(
+      stub,
+      `globalThis.fetch = async () => ({ ok: true, json: async () => ({ time: ${JSON.stringify(times)} }) });\n`,
+    );
+    const env = { RUNNER_TEMP: temp, NODE_OPTIONS: `--import=${pathToFileURL(stub).href}` };
+    const run = (name: string, cwd: string) => runScript(extractRunBlock(workflow("audit.yml"), name), { cwd, env });
+    expect(run("Stage the PR files", source).code).toBe(0);
+    tamper?.(join(temp, "audit-pr"));
+    const { code, output } = run("Accept only the expected files", checkout);
+    const files = DEPENDENCIES.map((name) => readFileSync(join(checkout, name), "utf8"));
+    const modes = DEPENDENCIES.map((name) => statSync(join(checkout, name)).mode & 0o777);
+    return { code, output, files, modes, ran: existsSync(join(checkout, "ran")) };
+  }
+
+  it("copies the three files over the checkout's, keeping their mode", async () => {
+    const result = accept();
+    expect(result.code).toBe(0);
+    expect(result.files).toEqual([
+      RAISED,
+      "new pnpm-lock.yaml $(touch ran)\n",
+      "new pnpm-workspace.yaml $(touch ran)\n",
+    ]);
+    expect(result.modes).toEqual([0o640, 0o640, 0o640]);
+    expect(result.ran).toBe(false);
+    expect(result.output).not.toContain("new ");
+  });
+
+  const manifest = (text: string) => (dir: string) => writeFileSync(join(dir, "package.json"), text);
+
+  it("accepts an unchanged package.json", async () => {
+    const result = accept(manifest(PINNED));
+    expect(result.code).toBe(0);
+    expect(result.files[0]).toBe(PINNED);
+  });
+
+  it("refuses a pin still inside the release-age wait, or one the registry does not date", async () => {
+    for (const times of [{ "12.10.0": new Date().toISOString() }, {}]) {
+      const result = accept(undefined, times);
+      expect(result.code).not.toBe(0);
+      expect(result.files).toEqual(OLD);
+    }
+  });
+
+  const at = (dir: string, name: string) => join(dir, name);
+  it.each<[string, (dir: string) => void]>([
+    ["a missing file", (dir) => rmSync(at(dir, "pnpm-lock.yaml"))],
+    ["an extra file", (dir) => writeFileSync(at(dir, "next.config.ts"), "x\n")],
+    ["a hidden extra file", (dir) => writeFileSync(at(dir, ".npmrc"), "x\n")],
+    [
+      "a symlink",
+      (dir) => {
+        rmSync(at(dir, "package.json"));
+        symlinkSync(at(dir, "pr-body.md"), at(dir, "package.json"));
+      },
+    ],
+    [
+      "a directory in place of a file",
+      (dir) => {
+        rmSync(at(dir, "package.json"));
+        mkdirSync(at(dir, "package.json"));
+      },
+    ],
+    ["an empty file", (dir) => writeFileSync(at(dir, "pnpm-workspace.yaml"), "")],
+    ["a changed script with the pin as it was", manifest(pinned("pnpm@12.6.0", "touch ran"))],
+    ["a changed script beside a raised pin", manifest(pinned("pnpm@12.10.0", "touch ran"))],
+    ["a package.json that differs only in its final newline", manifest(RAISED.trimEnd())],
+    ["a lower pin", manifest(pinned("pnpm@12.5.9"))],
+    ["a pin in another major", manifest(pinned("pnpm@13.0.0"))],
+    ["a pin with a hash", manifest(pinned("pnpm@12.10.0+sha512.abc"))],
+    ["another package manager", manifest(pinned("yarn@12.10.0"))],
+    ["a package.json that is not JSON", manifest("{")],
+  ])("refuses %s and writes nothing", async (_, tamper) => {
+    const result = accept(tamper);
+    expect(result.code).not.toBe(0);
+    expect(result.files).toEqual(OLD);
+  });
+});
+
+describe("audit.yml and dependabot.yml", () => {
   it("gives every npm update a default cooldown", async () => {
     const config = parse(readFileSync(join(__dirname, "..", ".github", "dependabot.yml"), "utf8")) as {
       updates: { "package-ecosystem": string; cooldown?: Record<string, number> }[];
@@ -2338,6 +2534,14 @@ describe("merger sweep", { timeout: 60_000, concurrent: true }, () => {
   });
 
   describe("audit lane", () => {
+    it("leaves a PR that also raises package.json to the owner", async () => {
+      const files = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"].map(modified);
+      await expectLeftOpen(
+        world("audit").get(E.compare(T, H), { status: "ahead", merge_base_commit: { sha: T }, files }),
+        /outside the lane/,
+      );
+    });
+
     it("refuses a head whose parent is not main's tip, or a PR not the owner's", async () => {
       await expectLeftOpen(
         world("audit").get(E.prCommits(5), [headCommit("audit", X)]),

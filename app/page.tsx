@@ -25,7 +25,7 @@ const failureModes = [
   },
   {
     title: "Dependabot does not bump the pnpm pin",
-    body: "The packageManager field is left untouched by Dependabot, so the one dependency the whole pipeline runs on is the one nothing auto-maintains. The audit job emits a loud warning when pnpm falls behind; the bump stays by hand, because a pnpm major needs a migration checklist.",
+    body: "The packageManager field is left untouched by Dependabot, so the one dependency the whole pipeline runs on is the one nothing auto-maintains. The audit job emits a loud warning when pnpm falls behind. It raises the pin only past an advisory against pnpm, within the same major, in a PR the owner merges.",
   },
   {
     title: "audit --fix=override emits overlapping overrides",
