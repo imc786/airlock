@@ -29,7 +29,7 @@ jobs:
       # Egress locked to the confirmed set: any call beyond these three endpoints is a supply-chain
       # signal, not noise; promoted from audit after runs converged here.
       - name: Harden runner (block egress)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -168,7 +168,7 @@ jobs:
 
     steps:
       - name: Harden runner (block egress)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -226,7 +226,7 @@ jobs:
 
       - name: Create pull request
         if: needs.regenerate.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           # AUTOMATION_TOKEN triggers CI unattended and passes ci.yml's owner check. No github.token
           # fallback: a GITHUB_TOKEN-opened PR is approval-required, so an unset secret fails loudly.
